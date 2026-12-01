@@ -371,6 +371,7 @@ async fn run(
     let mut chunks = response.bytes_stream();
     let mut buffer = vec![];
     let mut state = State::default();
+    let mut frames = 0usize;
     while let Some(chunk) = tokio::time::timeout(timeout, chunks.next())
         .await
         .map_err(|_| "Kiro stream idle timeout")?
@@ -378,6 +379,7 @@ async fn run(
         let chunk = chunk.map_err(|_| "Kiro stream interrupted")?;
         buffer.extend_from_slice(&chunk);
         for frame in event::decode(&mut buffer)? {
+            frames += 1;
             if matches!(
                 frame.headers.get(":message-type").map(String::as_str),
                 Some("exception" | "error")
@@ -412,9 +414,31 @@ async fn run(
     let has_text = output
         .content
         .iter()
-        .any(|c| c.as_text().is_some_and(|t| !t.text.is_empty()));
+        .any(|c| c.as_text().is_some_and(|t| !t.text.trim().is_empty()));
     if !has_tool && !has_text {
-        return Err("Kiro returned no usable response".into());
+        use crate::utils::diagnostics::{
+            append_assistant_message_diagnostic, create_assistant_message_diagnostic, ThrownValue,
+        };
+        let reason = if frames == 0 {
+            "empty stream"
+        } else if state.thinking {
+            "thinking only (unclosed tag)"
+        } else if !state.close_tag.is_empty() {
+            "thinking only"
+        } else if state.saw_content {
+            "empty or whitespace-only content"
+        } else {
+            "metadata only or unrecognized events"
+        };
+        let error = format!("Kiro returned no usable response ({frames} frames: {reason})");
+        let details = serde_json::Map::from_iter([(
+            "kind".into(),
+            Value::from(crate::utils::stream_failure::KIND_EMPTY_RESPONSE),
+        )]);
+        append_assistant_message_diagnostic(output, create_assistant_message_diagnostic(
+            "provider_stream_failure", &ThrownValue::Text(&error), Some(details),
+        ));
+        return Err(error);
     }
     output.stop_reason = if has_tool {
         "toolUse"
@@ -470,6 +494,7 @@ async fn run(
 struct State {
     text_index: Option<usize>,
     text: String,
+    saw_content: bool,
     thinking: bool,
     reasoning_done: bool,
     close_tag: String,
@@ -607,6 +632,7 @@ impl State {
             return Err("Kiro reported an error in the response stream".into());
         }
         if let Some(content) = typed.content.as_deref() {
+            self.saw_content = true;
             self.text.push_str(content);
             self.flush_text(output, stream, false);
         }
@@ -721,6 +747,7 @@ impl State {
             return Err("Kiro reported an error in the response stream".into());
         }
         if let Some(content) = value["content"].as_str() {
+            self.saw_content = true;
             self.text.push_str(content);
             self.flush_text(output, stream, false);
         }

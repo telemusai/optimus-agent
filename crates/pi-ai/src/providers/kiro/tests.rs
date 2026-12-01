@@ -684,3 +684,58 @@ async fn oauth_catalog_uses_management_get_and_preserves_runtime_model_urls() {
     assert_eq!(models[0].base_url, url);
     assert_eq!(models[0].max_tokens, 128000.0);
 }
+
+#[tokio::test]
+async fn empty_thinking_only_and_whitespace_kiro_responses_tag_empty_response_diagnostic() {
+    let cases = [
+        ("empty stream", Vec::new()),
+        (
+            "thinking only",
+            [
+                frame(json!({"content":"<thinking>private draft</thinking>"})),
+                frame(json!({"contextUsagePercentage":12.0})),
+            ]
+            .concat(),
+        ),
+        (
+            "thinking only (unclosed tag)",
+            frame(json!({"content":"<thinking>truncated thought"})),
+        ),
+        (
+            "empty or whitespace-only content",
+            frame(json!({"content":"   \n\t  "})),
+        ),
+    ];
+
+    for (expected_reason, body) in cases {
+        let (url, server) = fixture(body, 200, false).await;
+        let mut model = model();
+        model.base_url = url;
+        let result = stream_simple_kiro(&model, &context(), Some(&options()))
+            .result()
+            .await;
+        let _ = server.await.unwrap();
+        assert_eq!(result.stop_reason, STOP_REASON_ERROR);
+        let error = result.error_message.as_deref().unwrap_or("");
+        assert!(
+            error.contains("Kiro returned no usable response") && error.contains(expected_reason),
+            "unexpected error for {expected_reason}: {error}"
+        );
+        let kind = result
+            .diagnostics
+            .as_ref()
+            .and_then(|diags| {
+                diags.iter().find_map(|d| {
+                    (d.type_ == "provider_stream_failure")
+                        .then(|| d.details.as_ref()?.get("kind")?.as_str())
+                        .flatten()
+                })
+            });
+        assert_eq!(
+            kind,
+            Some(crate::utils::stream_failure::KIND_EMPTY_RESPONSE),
+            "expected empty_response diagnostic for {expected_reason}: {:?}",
+            result.diagnostics
+        );
+    }
+}

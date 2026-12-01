@@ -856,7 +856,7 @@ impl Transcript {
                     if custom_type == crate::core::messages::REFINEMENT_OUTCOME_CUSTOM_TYPE {
                         if let Ok(details) = serde_json::from_value(details.clone()) {
                             let component = Rc::new(RefCell::new(RefinementOutcomeMessageComponent::new(details)));
-                            component.borrow_mut().set_expanded(self.mode.borrow().tool_output_expanded);
+                            // New outcome cards stay compact until the user expands their details.
                             self.rows.push(Box::new(SharedComponent(component.clone())));
                             self.refinement_outcomes.push(component);
                             return;
@@ -5377,9 +5377,11 @@ fn apply_event(
             if let wire::AgentConnectionSessionEvent::CompactionEnd { result, aborted, error_message, .. } = event {
                 if let Some(error) = error_message {
                     mode.show_compaction_error(&error);
-                } else if !aborted && result.is_some() {
-                    // An idle snapshot or cancelled/skipped attempt is not recovery.
+                } else if aborted {
+                    mode.show_status("Compaction cancelled.", "dim");
+                } else if result.is_some() {
                     mode.clear_compaction_notices();
+                    mode.show_status("Conversation compacted.", "dim");
                 }
             }
         }
@@ -8627,6 +8629,33 @@ fn apply_event_legacy_for_speed(
         assert!(!rendered.contains("New session compaction failed"));
         assert!(rendered.contains("Foreign session notice"));
         assert!(rendered.contains("Unrelated retained error"));
+        assert!(rendered.contains("Conversation compacted."));
+    }
+
+    #[test]
+    fn refinement_outcome_stays_collapsed_even_when_tool_output_expanded() {
+        use pi_agent_core::types::{CustomAgentMessage, CustomMessageContent};
+        let mode = Rc::new(RefCell::new(stash_mode("refinement-collapsed-default")));
+        mode.borrow_mut().tool_output_expanded = true;
+        let transcript = Rc::new(RefCell::new(Transcript::new(mode.clone())));
+        let message = AgentMessage::Custom(CustomAgentMessage::Custom {
+            custom_type: crate::core::messages::REFINEMENT_OUTCOME_CUSTOM_TYPE.into(),
+            content: CustomMessageContent::Text("Refinement complete: Saved memory".into()),
+            display: true,
+            details: Some(serde_json::json!({
+                "refinementId": "test-collapsed",
+                "summary": "Saved memory\nwith second line",
+                "scope": "local",
+                "edits": []
+            })),
+            timestamp: 1,
+        });
+        apply_event(&mode, &transcript, wire::AgentConnectionSessionEvent::MessageStart { message });
+        assert_eq!(transcript.borrow().refinement_outcomes.len(), 1);
+        assert!(
+            !transcript.borrow().refinement_outcomes[0].borrow().expanded(),
+            "new refinement outcome cards must stay collapsed by default so they do not bury completion replies"
+        );
     }
 
     #[test]

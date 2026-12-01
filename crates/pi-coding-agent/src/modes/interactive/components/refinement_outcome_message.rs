@@ -176,7 +176,7 @@ pub struct CollapsedOutcomeLine {
 impl CollapsedOutcomeLine {
     pub fn new(summary: &str, suffix: &str) -> Self {
         Self {
-            summary: summary.to_string(),
+            summary: summary.split_whitespace().collect::<Vec<_>>().join(" "),
             suffix: suffix.to_string(),
         }
     }

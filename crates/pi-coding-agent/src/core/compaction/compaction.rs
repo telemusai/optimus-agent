@@ -352,6 +352,32 @@ fn is_permanent_provider_failure_kind(kind: Option<&str>, retries_performed: u32
     crate::core::provider_retry::is_permanent_provider_failure_kind(kind, f64::from(retries_performed))
 }
 
+const EMPTY_SUMMARY_ERROR: &str = "Summarization returned an empty summary";
+
+fn has_summary_output(message: &AssistantMessage) -> bool {
+    message.content.iter().any(|block| match block {
+        pi_ai::types::ContentBlock::Text(text) => !text.text.trim().is_empty(),
+        pi_ai::types::ContentBlock::ToolCall(_) => true,
+        pi_ai::types::ContentBlock::Thinking(_) => false,
+    })
+}
+
+fn apply_summary_model_options(
+    model: &Model,
+    thinking_level: Option<&ThinkingLevel>,
+    options: &mut pi_ai::types::SimpleStreamOptions,
+) {
+    options.reasoning = if model.api == "kiro-api" {
+        // The adapter assigns a fresh conversationId for each standalone request.
+        options.stream.session_id = None;
+        Some("off".to_string())
+    } else {
+        thinking_level
+            .filter(|level| model.reasoning && **level != ThinkingLevel::Off)
+            .map(|level| level.as_str().to_string())
+    };
+}
+
 /// `completeWithProviderRetry` for the summary call sites.
 async fn complete_with_provider_retry(
     // `Send + Sync` so awaiting the attempt inside the caller's `Send` future keeps
@@ -381,14 +407,18 @@ async fn complete_with_provider_retry(
             aborted.stop_reason = STOP_REASON_ABORTED.to_string();
             return Ok(aborted);
         }
+        let kind = provider_stream_failure_kind(&message);
+        // A completed, tool-free summary attempt can contain reasoning without a handoff.
+        let empty_summary = !has_summary_output(&message)
+            && (kind.as_deref() == Some(pi_ai::utils::stream_failure::KIND_EMPTY_RESPONSE)
+                || (kind.is_none() && message.error_message.as_deref() == Some(EMPTY_SUMMARY_ERROR)));
         if retries_performed >= max_retries
             || is_agent_lifecycle_failure(&message)
             || is_faux_provider_queue_exhausted(&message)
-            || crate::core::provider_retry::cannot_replay_provider_failure(&message)
+            || (!empty_summary && crate::core::provider_retry::cannot_replay_provider_failure(&message))
         {
             return Ok(message);
         }
-        let kind = provider_stream_failure_kind(&message);
         if is_permanent_provider_failure_kind(kind.as_deref(), retries_performed) {
             return Ok(message);
         }
@@ -2453,14 +2483,7 @@ async fn generate_bounded_summary(
                                 }
                                 Some(map)
                             });
-                            options.reasoning = None;
-                            if model.reasoning {
-                                if let Some(level) = thinking_level {
-                                    if level != pi_agent_core::types::ThinkingLevel::Off {
-                                        options.reasoning = Some(level.as_str().to_string());
-                                    }
-                                }
-                            }
+                            apply_summary_model_options(&model, thinking_level.as_ref(), &mut options);
                             let context = Context {
                             system_prompt: Some(SUMMARIZATION_SYSTEM_PROMPT.to_string()),
                             messages: vec![Message::User(pi_ai::types::UserMessage::new(
@@ -2480,14 +2503,11 @@ async fn generate_bounded_summary(
                             // Keep one retry owner. An empty successful response is not a usable
                             // checkpoint, so let the existing bounded provider policy retry it.
                             if message.stop_reason == pi_ai::types::STOP_REASON_STOP
-                            && !message
-                                .content
-                                .iter()
-                                .any(|part| matches!(part, pi_ai::types::ContentBlock::Text(text) if !text.text.trim().is_empty()))
-                        {
-                            message.stop_reason = STOP_REASON_ERROR.to_string();
-                            message.error_message = Some("Summarization returned an empty summary".to_string());
-                        }
+                                && !has_summary_output(&message)
+                            {
+                                message.stop_reason = STOP_REASON_ERROR.to_string();
+                                message.error_message = Some(EMPTY_SUMMARY_ERROR.to_string());
+                            }
                             request_metrics.finish(&message, signal.as_ref().is_some_and(|signal| signal.is_cancelled()));
                             Ok(message)
                         })
@@ -4497,5 +4517,87 @@ mod native_task_state_tests {
                 next_state.constraints
             );
         }
+    }
+
+    #[tokio::test]
+    async fn kiro_compaction_clears_session_id_disables_thinking_and_retries_empty_response() {
+        let mut model = Model::default();
+        model.id = "claude-opus-5.5".to_string();
+        model.name = "Claude Opus 5.5".to_string();
+        model.api = "kiro-api".to_string();
+        model.provider = "kiro".to_string();
+        model.reasoning = true;
+        model.context_window = 1_000_000.0;
+        model.max_tokens = 128_000.0;
+        let mut options = pi_ai::types::SimpleStreamOptions::default();
+        options.stream.session_id = Some("01a22ef7-adef-74b9-a4f1-23a89ddacac3".to_string());
+        apply_summary_model_options(&model, Some(&ThinkingLevel::High), &mut options);
+        assert_eq!(options.stream.session_id, None, "Kiro compaction must not reuse session_id");
+        assert_eq!(options.reasoning.as_deref(), Some("off"), "Kiro compaction must disable thinking");
+
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts_for_call = Arc::clone(&attempts);
+        let call = move || {
+            let count = attempts_for_call.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            Box::pin(async move {
+                let mut message = AssistantMessage {
+                    role: "assistant".to_string(),
+                    content: Vec::new(),
+                    api: "kiro-api".to_string(),
+                    provider: "kiro".to_string(),
+                    model: "claude-opus-5.5".to_string(),
+                    usage: pi_ai::types::Usage::default(),
+                    stop_reason: pi_ai::types::STOP_REASON_STOP.to_string(),
+                    stop_reason_raw: None,
+                    error_message: None,
+                    diagnostics: None,
+                    response_model: None,
+                    response_id: None,
+                    timestamp: 0,
+                };
+                if count == 1 {
+                    message.stop_reason = STOP_REASON_ERROR.to_string();
+                    message.content.push(pi_ai::types::ContentBlock::Thinking(
+                        pi_ai::types::ThinkingContent::new("private thinking only"),
+                    ));
+                    message.error_message =
+                        Some("Kiro returned no usable response (2 frames: thinking only)".to_string());
+                    let details = serde_json::Map::from_iter([(
+                        "kind".to_string(),
+                        serde_json::Value::from(pi_ai::utils::stream_failure::KIND_EMPTY_RESPONSE),
+                    )]);
+                    pi_ai::utils::diagnostics::append_assistant_message_diagnostic(
+                        &mut message,
+                        pi_ai::utils::diagnostics::create_assistant_message_diagnostic(
+                            "provider_stream_failure",
+                            &pi_ai::utils::diagnostics::ThrownValue::Text(
+                                "Kiro returned no usable response (2 frames: thinking only)",
+                            ),
+                            Some(details),
+                        ),
+                    );
+                } else {
+                    message.content.push(pi_ai::types::ContentBlock::Text(
+                        pi_ai::types::TextContent::new(
+                            "## Goal\nShip v0.1.50\n\n## Progress\n### Done\n- Fixed Kiro compaction",
+                        ),
+                    ));
+                }
+                Ok(message)
+            }) as pi_ai::types::BoxFuture<Result<AssistantMessage, String>>
+        };
+
+        let retry = ProviderRetryPolicy {
+            enabled: true,
+            max_retries: 2,
+            base_delay_ms: 1.0,
+            max_retry_delay_ms: 5.0,
+        };
+        let result = complete_with_provider_retry(&call, Some(&retry), None)
+            .await
+            .expect("empty Kiro thinking-only response should retry and succeed");
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(result.stop_reason, pi_ai::types::STOP_REASON_STOP);
+        assert!(has_summary_output(&result));
     }
 }
