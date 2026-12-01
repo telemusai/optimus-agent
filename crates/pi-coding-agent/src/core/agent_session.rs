@@ -11102,7 +11102,7 @@ async fn sender_queue_idle_tick(
             _ => return Err("Queued prompt normalization did not produce a prompt".to_string()),
         };
 
-        self.queue_prepared_prompt(
+        let action = self.create_prepared_turn_action(
             SESSION_INPUT_SCHEDULE_STEER,
             &text,
             images,
@@ -11113,8 +11113,8 @@ async fn sender_queue_idle_tick(
                 source: Some("interactive".to_string()),
                 ..Default::default()
             }),
-        )
-        .await;
+        );
+        self.admit_session_input(action, false)?;
         Ok(())
     }
 
@@ -11146,20 +11146,19 @@ async fn sender_queue_idle_tick(
             _ => return Err("Queued prompt normalization did not produce a prompt".to_string()),
         };
 
-        Ok(self
-            .queue_prepared_prompt(
-                SESSION_INPUT_SCHEDULE_FOLLOW_UP,
-                &text,
-                images,
-                Some(PreparedTurnActionOptions {
-                    queue_key,
-                    agent_message_id,
-                    resume_if_idle,
-                    source: Some("interactive".to_string()),
-                    ..Default::default()
-                }),
-            )
-            .await)
+        let action = self.create_prepared_turn_action(
+            SESSION_INPUT_SCHEDULE_FOLLOW_UP,
+            &text,
+            images,
+            Some(PreparedTurnActionOptions {
+                queue_key,
+                agent_message_id,
+                resume_if_idle,
+                source: Some("interactive".to_string()),
+                ..Default::default()
+            }),
+        );
+        self.admit_session_input(action, false).map(|(accepted, _, _)| accepted)
     }
 
     /// `restoreSessionActions`.
@@ -18828,8 +18827,7 @@ impl AgentSession {
                     self.resume_session_input_admission();
                 }
                 let message = self.as_error(&error);
-                let aborted = message == "Compaction cancelled"
-                    || error == COMPACTION_CANCELLED_ERROR_MESSAGE;
+                let aborted = error == COMPACTION_CANCELLED_ERROR_MESSAGE || error == ABORTED_ERROR_MESSAGE;
                 // TS 8129: `error instanceof CompactionSkippedError`, both messages.
                 let skipped = error == COMPACTION_SKIPPED_ERROR_MESSAGE
                     || error == COMPACTION_ALREADY_COMPACTED_ERROR_MESSAGE;

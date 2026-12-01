@@ -28,6 +28,7 @@ pub const KIND_PERMISSION: StreamFailureKind = "permission";
 pub const KIND_INVALID_REQUEST: StreamFailureKind = "invalid_request";
 pub const KIND_MALFORMED_RESPONSE: StreamFailureKind = "malformed_response";
 pub const KIND_REQUEST_INTERRUPTED: StreamFailureKind = "request_interrupted";
+pub const KIND_EMPTY_RESPONSE: StreamFailureKind = "empty_response";
 pub const KIND_UNKNOWN: StreamFailureKind = "unknown";
 /// Locally detected stall of the agent loop's provider stream (no events within
 /// the event-gap window, or the overall stream deadline elapsed). Never produced
