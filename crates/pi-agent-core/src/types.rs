@@ -202,7 +202,7 @@ pub type GetContinuationMessagesContext = ShouldStopAfterTurnContext;
 
 /// Thinking/reasoning level for models that support it.
 ///
-/// Note: "xhigh" and "max" are only supported by selected model families. Use the
+/// Note: "xhigh", "persistent" and "max" are only supported by selected model families. Use the
 /// model thinking-level metadata from pi-ai to detect support for a concrete model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -213,6 +213,7 @@ pub enum ThinkingLevel {
     Medium,
     High,
     Xhigh,
+    Persistent,
     Max,
 }
 
@@ -223,6 +224,20 @@ impl Default for ThinkingLevel {
 }
 
 impl ThinkingLevel {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "off" => Some(Self::Off),
+            "minimal" => Some(Self::Minimal),
+            "low" => Some(Self::Low),
+            "medium" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            "xhigh" => Some(Self::Xhigh),
+            "persistent" => Some(Self::Persistent),
+            "max" => Some(Self::Max),
+            _ => None,
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             ThinkingLevel::Off => "off",
@@ -231,6 +246,7 @@ impl ThinkingLevel {
             ThinkingLevel::Medium => "medium",
             ThinkingLevel::High => "high",
             ThinkingLevel::Xhigh => "xhigh",
+            ThinkingLevel::Persistent => "persistent",
             ThinkingLevel::Max => "max",
         }
     }
@@ -829,6 +845,12 @@ mod tests {
 
     #[test]
     fn thinking_level_serializes_lowercase() {
+        for name in pi_ai::models::EXTENDED_THINKING_LEVELS {
+            let level = ThinkingLevel::parse(name).unwrap();
+            assert_eq!(level.as_str(), name);
+            assert_eq!(serde_json::to_value(level).unwrap(), name);
+            assert_eq!(serde_json::from_value::<ThinkingLevel>(Value::String(name.into())).unwrap(), level);
+        }
         assert_eq!(serde_json::to_value(ThinkingLevel::Xhigh).unwrap(), Value::String("xhigh".into()));
         assert_eq!(serde_json::from_value::<ThinkingLevel>(Value::String("off".into())).unwrap(), ThinkingLevel::Off);
     }

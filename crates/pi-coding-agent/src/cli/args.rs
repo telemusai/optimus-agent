@@ -474,16 +474,7 @@ pub fn parse_args(args: &[String]) -> Args {
 /// lists exactly these strings, so `isValidThinkingLevel` and a successful
 /// mapping agree.
 fn thinking_level_from_str(level: &str) -> Option<ThinkingLevel> {
-    match level {
-        "off" => Some(ThinkingLevel::Off),
-        "minimal" => Some(ThinkingLevel::Minimal),
-        "low" => Some(ThinkingLevel::Low),
-        "medium" => Some(ThinkingLevel::Medium),
-        "high" => Some(ThinkingLevel::High),
-        "xhigh" => Some(ThinkingLevel::Xhigh),
-        "max" => Some(ThinkingLevel::Max),
-        _ => None,
-    }
+    ThinkingLevel::parse(level)
 }
 
 fn has_required_option_value(args: &[String], index: usize, flag: &str, result: &mut Args) -> bool {
@@ -601,13 +592,20 @@ mod tests {
     }
 
     #[test]
+    fn persistent_thinking_level_is_accepted() {
+        let args = parse(&["--thinking", "persistent"]);
+        assert_eq!(args.thinking, Some(ThinkingLevel::Persistent));
+        assert!(args.diagnostics.is_empty());
+    }
+
+    #[test]
     fn invalid_thinking_level_warns() {
         let args = parse(&["--thinking", "bogus"]);
         assert_eq!(args.thinking, None);
         assert_eq!(args.diagnostics[0].type_, DiagnosticType::Warning);
         assert_eq!(
             args.diagnostics[0].message,
-            "Invalid thinking level \"bogus\". Valid values: off, minimal, low, medium, high, xhigh, max"
+            "Invalid thinking level \"bogus\". Valid values: off, minimal, low, medium, high, xhigh, persistent, max"
         );
     }
 

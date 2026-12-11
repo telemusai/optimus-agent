@@ -627,6 +627,7 @@ pub fn thinking_level_descriptions() -> HashMap<ThinkingLevel, &'static str> {
         (ThinkingLevel::Medium, "Moderate reasoning (~8k tokens)"),
         (ThinkingLevel::High, "Deep reasoning (~16k tokens)"),
         (ThinkingLevel::Xhigh, "Very deep reasoning (~32k tokens)"),
+        (ThinkingLevel::Persistent, "Keep working on long-running tasks"),
         (ThinkingLevel::Max, "Maximum reasoning"),
     ])
 }

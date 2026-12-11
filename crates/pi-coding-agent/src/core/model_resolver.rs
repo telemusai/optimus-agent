@@ -14,8 +14,7 @@ use crate::core::prime_inference_models::is_private_prime_inference_model;
 
 pub const PRIME_INFERENCE_DEFAULT_MODEL_ID: &str = "z-ai/glm-5.3";
 
-/// `THINKING_LEVELS` from core/thinking-levels.ts (owned by another slice).
-pub const THINKING_LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+pub use crate::core::thinking_levels::THINKING_LEVELS;
 /// `DEFAULT_THINKING_LEVEL` from core/defaults.ts (owned by another slice).
 pub const DEFAULT_THINKING_LEVEL: &str = "medium";
 

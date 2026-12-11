@@ -1083,11 +1083,11 @@ fn read_openai_codex_account_id(token: &str) -> Option<String> {
 /// Shipping a new Codex model takes two edits, and both are required:
 /// 1. Add reviewed metadata to `pi-ai/src/models.subscription.json`.
 /// 2. Raise this constant to a Codex CLI release whose catalog includes that
-///    model. The Codex 0.171.0 catalog included GPT-6.2 Astra and Sol on
-///    2026-11-20. Account rollout is still provider-owned.
+///    model. The Codex 0.177.1 catalog included GPT-6.3 Astra on
+///    2026-12-12. Account rollout is still provider-owned.
 ///
 /// Catalog behaviour measured 2026-08-13; see #702.
-const OPENAI_CODEX_CLIENT_VERSION: &str = "0.171.0";
+const OPENAI_CODEX_CLIENT_VERSION: &str = "0.177.1";
 
 fn openai_codex_models_url(base_url: &str) -> String {
     let normalized = base_url.trim_end_matches('/');
@@ -4508,6 +4508,7 @@ mod tests {
         for (status, body, expected) in [
             (200, json!({"models": [{"slug": "gpt-6.1-sol"}, {"slug": "gpt-6-sol"}, {"slug": "gpt-6-luna"}]}),
                 vec!["gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna"]),
+            (200, json!({"models": [{"slug": "gpt-6.3-astra"}]}), vec!["gpt-6.3-astra"]),
             (200, json!({"models": [{"slug": "gpt-6.2-astra"}]}), vec!["gpt-6.2-astra"]),
             (200, json!({"models": [{"slug": "gpt-6.2-sol"}]}), vec!["gpt-6.2-sol"]),
             (200, json!({"models": [{"slug": "gpt-6.1-sol"}]}), vec!["gpt-6.1-sol"]),
@@ -4532,7 +4533,7 @@ mod tests {
                 observed_calls.fetch_add(1, Ordering::SeqCst);
                 assert_eq!(request.method, "GET");
                 assert_eq!(request.url,
-                    "https://chatgpt.com/backend-api/codex/models?client_version=0.171.0");
+                    "https://chatgpt.com/backend-api/codex/models?client_version=0.177.1");
                 assert!(request.body.is_none());
                 assert!(request.headers.contains(&(
                     "Authorization".to_string(), format!("Bearer {}", expected_token),

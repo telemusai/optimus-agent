@@ -156,15 +156,7 @@ fn session_context_value(context: &crate::core::session_manager::SessionContext)
 /// `thinkingLevel` as `ThinkingLevel`; an unknown string falls back to `Off`,
 /// which is the same member the daemon wire emits for "off".
 fn parse_thinking_level(level: &str) -> ThinkingLevel {
-    match level {
-        "minimal" => ThinkingLevel::Minimal,
-        "low" => ThinkingLevel::Low,
-        "medium" => ThinkingLevel::Medium,
-        "high" => ThinkingLevel::High,
-        "xhigh" => ThinkingLevel::Xhigh,
-        "max" => ThinkingLevel::Max,
-        _ => ThinkingLevel::Off,
-    }
+    ThinkingLevel::parse(level).unwrap_or_default()
 }
 
 /// `ServiceTier` is `string | null` on the wire.

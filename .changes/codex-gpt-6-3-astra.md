@@ -1,0 +1,1 @@
+- Added GPT-6.3 Astra on Codex with Fast mode and a Persistent option before Max in `/effort`.

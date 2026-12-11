@@ -61,8 +61,50 @@ fn codex_subscription_requests_keep_ids_reasoning_and_existing_auth_shape() {
 }
 
 #[test]
+fn codex_astra_63_persistent_is_opt_in_and_turn_scoped() {
+    use pi_ai::types::{Message, UserContent, UserMessage};
+    let model = get_model("openai-codex", "gpt-6.3-astra").unwrap();
+    assert_eq!(model.context_window, 272_000.0);
+    assert_eq!(model.max_tokens, 128_000.0);
+    assert_eq!(model.input, vec![InputModality::Text, InputModality::Image]);
+    assert!(supports_fast_mode(model));
+    assert!(!pi_ai::models::supports_ultrafast_mode(model));
+    let levels = ["low", "medium", "high", "xhigh", "persistent", "max"];
+    assert_eq!(get_supported_thinking_levels(model), levels);
+    let context = Context::new(Some("Keep this prompt".into()), vec![
+        Message::User(UserMessage::new(UserContent::Text("first".into()), 0)),
+        Message::User(UserMessage::new(UserContent::Text("second".into()), 86_400_000)),
+    ], None);
+    for level in levels {
+        let options = OpenAICodexResponsesOptions {
+            reasoning_effort: Some(level.into()),
+            ..Default::default()
+        };
+        let body = build_request_body(model, &context, Some(&options)).unwrap();
+        assert_eq!(body["model"], "gpt-6.3-astra");
+        assert_eq!(body["instructions"], "Keep this prompt");
+        assert_eq!(body["store"], false);
+        assert_eq!(body["stream"], true);
+        let input = body["input"].as_array().unwrap();
+        if level == "persistent" {
+            assert_eq!(body["reasoning"]["effort"], "disabled");
+            assert_eq!(input.len(), 3);
+            assert_eq!(input[0]["role"], "developer");
+            let instructions = input[0]["content"][0]["text"].as_str().unwrap();
+            assert!(instructions.starts_with("<persistent_mode>"));
+            assert!(instructions.contains("1970-01-03T00:00:00Z"));
+            let previous = get_model("openai-codex", "gpt-6.2-astra").unwrap();
+            assert!(build_request_body(previous, &context, Some(&options)).is_err());
+        } else {
+            assert_eq!(body["reasoning"]["effort"], level);
+            assert_eq!(input.len(), 2);
+        }
+    }
+}
+
+#[test]
 fn codex_gpt6_fast_requests_preserve_nullable_service_tier() {
-    for id in ["gpt-6-astra", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.2-sol"] {
+    for id in ["gpt-6-astra", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra"] {
         let model = get_model("openai-codex", id).expect("requested Codex model");
         assert!(supports_fast_mode(model), "openai-codex/{id}");
         let mut tiers = vec![

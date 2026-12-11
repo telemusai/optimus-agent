@@ -66,7 +66,7 @@ pub const SESSION_WEBSOCKET_CACHE_TTL_MS: u64 = 5 * 60 * 1000;
 pub struct OpenAICodexResponsesOptions {
     #[serde(flatten)]
     pub stream: StreamOptions,
-    /// `reasoningEffort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"`
+    /// `reasoningEffort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "persistent" | "max"`
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
     /// `reasoningSummary?: "auto" | "concise" | "detailed" | "off" | "on" | null`
@@ -417,6 +417,42 @@ pub fn build_request_body(
     context: &Context,
     options: Option<&OpenAICodexResponsesOptions>,
 ) -> Result<RequestBody, String> {
+    let mut body = build_base_request_body(model, context, options)?;
+    if options.and_then(|o| o.reasoning_effort.as_deref()) == Some("persistent") {
+        // Codex disables the fixed effort and supplies turn-scoped guidance.
+        // Keep this out of compaction checkpoints and ordinary effort requests.
+        if body["reasoning"]["effort"] != "disabled" {
+            return Err(format!("Persistent mode is unavailable for {}", model.id));
+        }
+        let input = body.get_mut("input").and_then(Value::as_array_mut).expect("Codex input array");
+        input.insert(0, persistent_instructions(context));
+    }
+    Ok(body)
+}
+
+fn persistent_instructions(context: &Context) -> Value {
+    // Use the same deadline on tool continuations of the current user turn.
+    let start = context.messages.iter().rev()
+        .filter_map(|message| message.as_user())
+        .find(|message| message.provider_context.is_none())
+        .and_then(|message| chrono::DateTime::from_timestamp_millis(message.timestamp))
+        .unwrap_or_else(chrono::Utc::now);
+    let deadline = start.checked_add_signed(chrono::Duration::hours(24)).unwrap_or(start);
+    let text = format!(
+        "<persistent_mode>\nWork through the user's task until you have verified the result or hit a genuine blocker. \
+         Use available tools, learn from failed attempts and try other approaches within the user's scope. \
+         Respect cancellation and permission limits. Finish as soon as the task is complete. \
+         The task deadline is {}.\n</persistent_mode>",
+        deadline.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+    );
+    serde_json::json!({"role": "developer", "content": [{"type": "input_text", "text": text}]})
+}
+
+fn build_base_request_body(
+    model: &Model,
+    context: &Context,
+    options: Option<&OpenAICodexResponsesOptions>,
+) -> Result<RequestBody, String> {
     let messages = convert_responses_messages(
         model,
         context,
@@ -605,7 +641,7 @@ pub(crate) async fn try_compact_openai_codex_responses_typed(
         text_verbosity: None,
         on_output_item_done: None,
     };
-    let body = build_request_body(model, &compaction_context, Some(&typed))
+    let body = build_base_request_body(model, &compaction_context, Some(&typed))
         .map_err(|error| CompactionRequestError::new(error, 0, None))?;
     let input: Vec<Value> = body
         .get("input")

@@ -30,13 +30,14 @@ pub fn settings_submenu_select_list_layout() -> SelectListLayoutOptions {
 }
 
 /// `THINKING_DESCRIPTIONS`.
-pub const THINKING_DESCRIPTIONS: [(&str, &str); 7] = [
+pub const THINKING_DESCRIPTIONS: [(&str, &str); 8] = [
     ("off", "No reasoning"),
     ("minimal", "Very brief reasoning"),
     ("low", "Light reasoning"),
     ("medium", "Moderate reasoning"),
     ("high", "Deep reasoning"),
     ("xhigh", "Very deep reasoning"),
+    ("persistent", "Keep working on long-running tasks"),
     ("max", "Maximum reasoning"),
 ];
 
@@ -993,7 +994,7 @@ mod tests {
 
     #[test]
     fn thinking_descriptions_match_the_typescript_table() {
-        assert_eq!(THINKING_DESCRIPTIONS.len(), 7);
+        assert_eq!(THINKING_DESCRIPTIONS.map(|(level, _)| level), crate::core::thinking_levels::THINKING_LEVELS);
         assert_eq!(thinking_description("off"), "No reasoning");
         assert_eq!(thinking_description("xhigh"), "Very deep reasoning");
         assert_eq!(thinking_description("max"), "Maximum reasoning");

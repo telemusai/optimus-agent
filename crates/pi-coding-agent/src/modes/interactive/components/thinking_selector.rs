@@ -35,6 +35,7 @@ pub fn level_description(level: ThinkingLevel) -> &'static str {
         ThinkingLevel::Medium => "Moderate reasoning",
         ThinkingLevel::High => "Deep reasoning",
         ThinkingLevel::Xhigh => "Very deep reasoning",
+        ThinkingLevel::Persistent => "Keep working on long-running tasks",
         ThinkingLevel::Max => "Maximum reasoning",
     }
 }
@@ -46,16 +47,7 @@ fn border_color() -> ColorFn {
 
 /// `item.value as ThinkingLevel`.
 fn thinking_level_from_str(value: &str) -> Option<ThinkingLevel> {
-    match value {
-        "off" => Some(ThinkingLevel::Off),
-        "minimal" => Some(ThinkingLevel::Minimal),
-        "low" => Some(ThinkingLevel::Low),
-        "medium" => Some(ThinkingLevel::Medium),
-        "high" => Some(ThinkingLevel::High),
-        "xhigh" => Some(ThinkingLevel::Xhigh),
-        "max" => Some(ThinkingLevel::Max),
-        _ => None,
-    }
+    ThinkingLevel::parse(value)
 }
 
 /// Port of `ThinkingSelectorComponent extends Container`.
@@ -152,7 +144,7 @@ mod tests {
         let mut picker = ThinkingSelectorComponent::new(
             ThinkingLevel::High,
             &[ThinkingLevel::Low, ThinkingLevel::Medium, ThinkingLevel::High,
-              ThinkingLevel::Xhigh, ThinkingLevel::Max],
+              ThinkingLevel::Xhigh, ThinkingLevel::Persistent, ThinkingLevel::Max],
             Box::new(move |value| output.set(Some(value))),
             Box::new(|| panic!("selection must not cancel")),
         );
@@ -160,6 +152,14 @@ mod tests {
         picker.handle_input("\x1b[B");
         picker.handle_input("\r");
         assert_eq!(selected.get(), Some(ThinkingLevel::Xhigh));
+        picker.handle_input("\x1b[B");
+        picker.handle_input("\r");
+        assert_eq!(selected.get(), Some(ThinkingLevel::Persistent));
+        picker.handle_input("\x1b[B");
+        picker.handle_input("\r");
+        assert_eq!(selected.get(), Some(ThinkingLevel::Max));
+        picker.handle_input("\x1b[A");
+        picker.handle_input("\x1b[A");
         picker.handle_input("\x1b[A");
         picker.handle_input("\r");
         assert_eq!(selected.get(), Some(ThinkingLevel::High));

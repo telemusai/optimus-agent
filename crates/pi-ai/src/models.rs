@@ -45,6 +45,7 @@ pub const GPT_6_SOL: &str = "gpt-6-sol";
 pub const GPT_6_1_SOL: &str = "gpt-6.1-sol";
 pub const GPT_6_2_ASTRA: &str = "gpt-6.2-astra";
 pub const GPT_6_2_SOL: &str = "gpt-6.2-sol";
+pub const GPT_6_3_ASTRA: &str = "gpt-6.3-astra";
 
 /// `supportsFastMode(model)`.
 pub fn supports_fast_mode(model: &Model) -> bool {
@@ -53,7 +54,7 @@ pub fn supports_fast_mode(model: &Model) -> bool {
         || model.id == GPT_5_6
         || model.id.starts_with(GPT_5_6_PREFIX)
         || model.id == GPT_6_ASTRA;
-    let codex_only_id = matches!(model.id.as_str(), GPT_6_SOL | GPT_6_1_SOL | GPT_6_2_ASTRA | GPT_6_2_SOL);
+    let codex_only_id = matches!(model.id.as_str(), GPT_6_SOL | GPT_6_1_SOL | GPT_6_2_ASTRA | GPT_6_2_SOL | GPT_6_3_ASTRA);
     let codex_route = model.provider == "openai-codex" && model.api == "openai-codex-responses";
     let openai_route = model.provider == "openai" && model.api == "openai-responses";
     (codex_route && (eligible_id || codex_only_id)) || (openai_route && eligible_id)
@@ -105,7 +106,8 @@ pub fn calculate_cost(model: &Model, usage: &mut Usage, overrides: Option<&CostO
         usage.cost.input + usage.cost.output + usage.cost.cache_read + usage.cost.cache_write;
 }
 
-pub const EXTENDED_THINKING_LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+pub const EXTENDED_THINKING_LEVELS: [&str; 8] =
+    ["off", "minimal", "low", "medium", "high", "xhigh", "persistent", "max"];
 
 /// `getSupportedThinkingLevels(model)`.
 pub fn get_supported_thinking_levels(model: &Model) -> Vec<String> {
@@ -120,7 +122,7 @@ pub fn get_supported_thinking_levels(model: &Model) -> Vec<String> {
             if matches!(mapped, Some(None)) {
                 return false;
             }
-            if **level == "xhigh" || **level == "max" {
+            if matches!(**level, "xhigh" | "persistent" | "max") {
                 return mapped.is_some();
             }
             true
@@ -146,13 +148,14 @@ pub fn clamp_thinking_level(model: &Model, level: &str) -> String {
             .unwrap_or_else(|| "off".to_string());
     };
 
+    // Persistent is an explicit mode, never a fallback for a fixed effort.
     for candidate in EXTENDED_THINKING_LEVELS.iter().skip(requested_index) {
-        if available_levels.iter().any(|available| available == candidate) {
+        if *candidate != "persistent" && available_levels.iter().any(|available| available == candidate) {
             return (*candidate).to_string();
         }
     }
     for candidate in EXTENDED_THINKING_LEVELS.iter().take(requested_index).rev() {
-        if available_levels.iter().any(|available| available == candidate) {
+        if *candidate != "persistent" && available_levels.iter().any(|available| available == candidate) {
             return (*candidate).to_string();
         }
     }
@@ -267,7 +270,11 @@ mod tests {
             ("xhigh".to_string(), Some("xhigh".to_string())),
             ("max".to_string(), Some("max".to_string())),
         ]));
-        assert_eq!(get_supported_thinking_levels(&model), EXTENDED_THINKING_LEVELS);
+        assert_eq!(get_supported_thinking_levels(&model), ["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+        let map = model.thinking_level_map.as_mut().unwrap();
+        map.insert("persistent".into(), Some("disabled".into()));
+        map.insert("max".into(), None);
+        assert_eq!(clamp_thinking_level(&model, "max"), "xhigh");
 
         let mut map = crate::types::ThinkingLevelMap::new();
         map.insert("xhigh".to_string(), None);
@@ -304,7 +311,7 @@ mod tests {
     fn fast_mode_requires_eligible_id_and_route() {
         for id in [
             GPT_5_4, GPT_5_5, GPT_5_6, "gpt-5.6-astra", "gpt-5.6-anything",
-            GPT_6_ASTRA, GPT_6_SOL, GPT_6_1_SOL, GPT_6_2_ASTRA, GPT_6_2_SOL,
+            GPT_6_ASTRA, GPT_6_SOL, GPT_6_1_SOL, GPT_6_2_ASTRA, GPT_6_2_SOL, GPT_6_3_ASTRA,
         ] {
             for provider in [
                 "openai", "openai-codex", "github-copilot", "openrouter", "custom",
@@ -317,7 +324,7 @@ mod tests {
                     let model = Model::new(id, id, api, provider, "https://fixture.invalid");
                     let codex = provider == "openai-codex" && api == "openai-codex-responses";
                     let openai = provider == "openai" && api == "openai-responses"
-                        && !matches!(id, GPT_6_SOL | GPT_6_1_SOL | GPT_6_2_ASTRA | GPT_6_2_SOL);
+                        && !matches!(id, GPT_6_SOL | GPT_6_1_SOL | GPT_6_2_ASTRA | GPT_6_2_SOL | GPT_6_3_ASTRA);
                     assert_eq!(supports_fast_mode(&model), codex || openai, "{provider}/{id} via {api}");
                 }
             }
@@ -362,7 +369,7 @@ mod tests {
     #[test]
     fn ultrafast_mode_rejects_unreviewed_model_ids() {
         for id in [
-            GPT_6_SOL, "gpt-6.2-sol-preview", "gpt-6.2-astra-preview", "gpt-6.1-astra", "gpt-6-astra-preview",
+            GPT_6_SOL, GPT_6_3_ASTRA, "gpt-6.2-sol-preview", "gpt-6.2-astra-preview", "gpt-6.1-astra", "gpt-6-astra-preview",
             "gpt-6.1-sol-preview", "gpt-6-astra-2026-09-30", "gpt-6.1-sol-2026-09-30",
             "gpt-6-astrax", "gpt-6.1-solx", "GPT-6-ASTRA", " gpt-6-astra", "gpt-6-astra ",
             "openai-codex/gpt-6-astra", "",
