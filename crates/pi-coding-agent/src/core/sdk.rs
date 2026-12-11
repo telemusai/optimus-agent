@@ -392,6 +392,10 @@ pub async fn create_agent_session_with_factories(
         )),
     };
 
+    if options.thinking_level == Some(ThinkingLevel::Persistent) && thinking_level != ThinkingLevel::Persistent {
+        return Err("The selected model does not support persistent mode".into());
+    }
+
     let service_tier_preference = options.service_tier.clone().unwrap_or_else(|| {
         if has_service_tier_entry {
             existing_session.service_tier.clone()
@@ -860,15 +864,7 @@ const IMAGE_READING_DISABLED: &str = "Image reading is disabled.";
 
 /// `clampThinkingLevel(model, thinkingLevel) as ThinkingLevel`.
 pub fn parse_thinking_level(value: &str) -> ThinkingLevel {
-    match value {
-        "minimal" => ThinkingLevel::Minimal,
-        "low" => ThinkingLevel::Low,
-        "medium" => ThinkingLevel::Medium,
-        "high" => ThinkingLevel::High,
-        "xhigh" => ThinkingLevel::Xhigh,
-        "max" => ThinkingLevel::Max,
-        _ => ThinkingLevel::Off,
-    }
+    ThinkingLevel::parse(value).unwrap_or_default()
 }
 
 /// `thinkingLevel` serialized back to its wire name.
@@ -974,7 +970,7 @@ mod tests {
 
     #[test]
     fn thinking_level_name_round_trips_every_level() {
-        for name in ["off", "minimal", "low", "medium", "high", "xhigh", "max"] {
+        for name in crate::core::thinking_levels::THINKING_LEVELS {
             assert_eq!(thinking_level_name(&parse_thinking_level(name)), name);
         }
     }

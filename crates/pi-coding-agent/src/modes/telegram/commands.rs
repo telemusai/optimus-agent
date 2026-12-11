@@ -689,16 +689,7 @@ fn format_heartbeat_value(value: &serde_json::Value) -> String {
 }
 
 fn thinking_level_from_str(value: &str) -> Option<ThinkingLevel> {
-    match value {
-        "off" => Some(ThinkingLevel::Off),
-        "minimal" => Some(ThinkingLevel::Minimal),
-        "low" => Some(ThinkingLevel::Low),
-        "medium" => Some(ThinkingLevel::Medium),
-        "high" => Some(ThinkingLevel::High),
-        "xhigh" => Some(ThinkingLevel::Xhigh),
-        "max" => Some(ThinkingLevel::Max),
-        _ => None,
-    }
+    ThinkingLevel::parse(value)
 }
 
 /// `Number#toLocaleString()` with the default (en-US) grouping.

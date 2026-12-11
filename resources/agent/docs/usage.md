@@ -237,7 +237,7 @@ cat README.md | optimus-agent -p "Summarize this text"
 | `--provider <name>` | Provider, such as `anthropic`, `openai`, or `google` |
 | `--model <pattern>` | Model pattern or ID; supports `provider/id` and optional `:<thinking>` |
 | `--api-key <key>` | API key, overriding environment variables |
-| `--thinking <level>` | `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max` |
+| `--thinking <level>` | `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `persistent` (GPT-6.3 Astra on Codex), or `max` |
 | `--models <patterns>` | Comma-separated patterns for Ctrl+P cycling |
 
 Use `optimus-agent model list [search]` to list available models.

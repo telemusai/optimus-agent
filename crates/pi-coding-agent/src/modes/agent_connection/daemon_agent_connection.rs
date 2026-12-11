@@ -4769,16 +4769,7 @@ impl AgentConnectionSessionWatcher for DaemonWatcherConnection {
 
 /// `thinkingLevel` narrowing used by `cycleThinkingLevel`.
 fn thinking_level_from_str(value: &str) -> Option<ThinkingLevel> {
-    match value {
-        "off" => Some(ThinkingLevel::Off),
-        "minimal" => Some(ThinkingLevel::Minimal),
-        "low" => Some(ThinkingLevel::Low),
-        "medium" => Some(ThinkingLevel::Medium),
-        "high" => Some(ThinkingLevel::High),
-        "xhigh" => Some(ThinkingLevel::Xhigh),
-        "max" => Some(ThinkingLevel::Max),
-        _ => None,
-    }
+    ThinkingLevel::parse(value)
 }
 
 #[cfg(test)]
@@ -5098,6 +5089,7 @@ mod tests {
     #[test]
     fn thinking_levels_parse_like_the_union() {
         assert_eq!(thinking_level_from_str("xhigh"), Some(ThinkingLevel::Xhigh));
+        assert_eq!(thinking_level_from_str("persistent"), Some(ThinkingLevel::Persistent));
         assert_eq!(thinking_level_from_str("bogus"), None);
     }
 }

@@ -807,9 +807,7 @@ impl Theme {
             "low" => "thinkingLow",
             "medium" => "thinkingMedium",
             "high" => "thinkingHigh",
-            "xhigh" => "thinkingXhigh",
-            // Reuse the xhigh color: a dedicated max color would touch every theme preset.
-            "max" => "thinkingXhigh",
+            "xhigh" | "persistent" | "max" => "thinkingXhigh",
             _ => "thinkingOff",
         };
         let ansi = self.fg_colors.get(color).cloned().unwrap_or_default();

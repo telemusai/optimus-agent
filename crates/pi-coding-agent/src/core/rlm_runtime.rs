@@ -225,21 +225,13 @@ pub fn normalize_requested_rlm_subagent_thinking_level(
         return Err(format!("{operation} thinking must be a string"));
     };
     let level = level.trim().to_lowercase();
-    let Some(known) = THINKING_LEVELS.iter().find(|known| **known == level) else {
+    let Some(known) = ThinkingLevel::parse(&level) else {
         return Err(format!(
             "{operation} thinking must be one of: {}",
             THINKING_LEVELS.join(", ")
         ));
     };
-    Ok(Some(match *known {
-        "off" => ThinkingLevel::Off,
-        "minimal" => ThinkingLevel::Minimal,
-        "low" => ThinkingLevel::Low,
-        "medium" => ThinkingLevel::Medium,
-        "high" => ThinkingLevel::High,
-        "xhigh" => ThinkingLevel::Xhigh,
-        _ => ThinkingLevel::Max,
-    }))
+    Ok(Some(known))
 }
 
 /// `normalizeRequestedRlmSubagentModel(value, operation = "rlm.run")`.

@@ -4,6 +4,31 @@
 catalog. It does not change sign-in, select a model automatically, or grant an
 account access. Explicit user model definitions still override built-in entries.
 
+## GPT-6.3 Astra on Codex
+
+Use your existing Codex sign-in. Select **GPT-6.3 Astra** in `/model` and
+`persistent` in `/effort`, or start a new session with this command.
+
+```sh
+optimus-agent --provider openai-codex --model gpt-6.3-astra --thinking persistent
+```
+
+The menu order is `low`, `medium`, `high`, `xhigh`, `persistent`, `max`.
+Persistent gives Astra a 24-hour deadline for the current task and asks
+it to verify the result across tool calls. It can finish early. Keep the
+session running. Use `/effort high` to return to a fixed effort.
+
+Optimus keeps `persistent` in session settings. It sends `disabled` for the
+fixed reasoning effort and supplies separate developer instructions, following
+[Codex CLI effort handling](https://github.com/openai/codex/blob/24f95b8ce11b58453b2fc93c0c27e16b8a881034/codex-rs/protocol/src/openai_models/reasoning_effort.rs).
+This integration uses the Codex subscription endpoint. The public Responses
+API has a [different persistent reasoning contract](https://developers.openai.com/api/docs/guides/persistent-reasoning).
+
+The Codex 0.177.1 account catalog lists a default context of 272,000 tokens.
+Optimus accepts text and images on this route. Fast is available through
+`/fast`. This model does not offer Ultrafast. The 128,000-token output limit
+and standard cost estimates follow the [model card](https://developers.openai.com/api/docs/models/gpt-6.3-astra).
+
 ## GPT-6.2 Astra on Codex
 
 Use your Codex sign-in and select High reasoning with:
