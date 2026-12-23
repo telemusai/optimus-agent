@@ -15,6 +15,9 @@
 //! Both aborts surface as a retryable `provider_stream_failure` message
 //! (kind `stream_stall`) so the existing provider-retry policy re-issues the
 //! request instead of hanging or ending the turn as terminal.
+//!
+//! A separate fixed deadline for each unfinished tool call is terminal:
+//! continued generation is not a transient transport failure.
 
 use std::future::Future;
 use std::time::Duration;
@@ -30,6 +33,7 @@ use pi_ai::utils::diagnostics::{
 use pi_ai::utils::event_stream::AssistantMessageEventStream;
 use pi_ai::utils::stream_failure::{KIND_STREAM_STALL, KIND_TRUNCATED_RESPONSE};
 use serde_json::{Map, Value};
+use tokio::time::Instant;
 
 use crate::types::AgentLoopConfig;
 
@@ -100,6 +104,47 @@ pub fn raise_env_for_armed_turn(deadline_seconds: u64) -> (u64, u64) {
 
 const LOG_COMPONENT: &str = "agent-core.stream-watchdog";
 
+const TOOL_CALL_GENERATION_LIMIT: Duration = Duration::from_secs(180);
+
+/// A call can keep producing argument deltas indefinitely without a silent gap.
+/// Parallel calls have separate budgets, keyed by provider content block.
+#[derive(Default)]
+pub(crate) struct ToolCallDeadlines {
+    pending: std::collections::HashMap<usize, Instant>,
+}
+
+impl ToolCallDeadlines {
+    pub(crate) fn observe(&mut self, event: &AssistantMessageEvent, now: Instant) {
+        match event {
+            AssistantMessageEvent::ToolCallStart { content_index, .. }
+            | AssistantMessageEvent::ToolCallDelta { content_index, .. } => {
+                self.pending.entry(*content_index).or_insert(now);
+            }
+            AssistantMessageEvent::ToolCallEnd { content_index, .. } => {
+                self.pending.remove(content_index);
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn deadline_at(&self) -> Option<Instant> {
+        self.pending.values().min().map(|start| *start + TOOL_CALL_GENERATION_LIMIT)
+    }
+
+    pub(crate) fn effective_deadline(
+        &self,
+        stream: Option<Instant>,
+    ) -> (Option<Instant>, StreamStallLimit) {
+        match self.deadline_at() {
+            Some(at) if stream.is_none_or(|end| at <= end) => (
+                Some(at),
+                StreamStallLimit::ToolCallDeadline(at - TOOL_CALL_GENERATION_LIMIT),
+            ),
+            _ => (stream, StreamStallLimit::StreamDeadline),
+        }
+    }
+}
+
 /// Which watchdog limit expired for one attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StreamStallLimit {
@@ -107,6 +152,8 @@ pub(crate) enum StreamStallLimit {
     EventGap,
     /// The whole stream phase exceeded `PRIME_AGENT_STREAM_DEADLINE_MS`.
     StreamDeadline,
+    /// Time since the first event for an unfinished tool call.
+    ToolCallDeadline(Instant),
 }
 
 impl StreamStallLimit {
@@ -114,6 +161,7 @@ impl StreamStallLimit {
         match self {
             StreamStallLimit::EventGap => "event_gap",
             StreamStallLimit::StreamDeadline => "stream_deadline",
+            StreamStallLimit::ToolCallDeadline(_) => "tool_call_deadline",
         }
     }
 
@@ -125,6 +173,7 @@ impl StreamStallLimit {
             StreamStallLimit::StreamDeadline => watchdog
                 .stream_deadline
                 .expect("the stream deadline is enabled when the deadline limit fires"),
+            StreamStallLimit::ToolCallDeadline(_) => TOOL_CALL_GENERATION_LIMIT,
         }
     }
 
@@ -137,6 +186,7 @@ impl StreamStallLimit {
         match self {
             StreamStallLimit::EventGap => last_event_at.elapsed(),
             StreamStallLimit::StreamDeadline => attempt_started.elapsed(),
+            StreamStallLimit::ToolCallDeadline(start) => start.elapsed(),
         }
     }
 
@@ -146,6 +196,10 @@ impl StreamStallLimit {
                 "Provider stream stalled: no events for {}ms (event gap limit {}ms)",
                 elapsed.as_millis(),
                 configured.as_millis()
+            ),
+            StreamStallLimit::ToolCallDeadline(_) => format!(
+                "Tool call generation exceeded {}s. The incomplete call was not run.",
+                configured.as_secs()
             ),
             StreamStallLimit::StreamDeadline => format!(
                 "Provider stream exceeded the {}ms overall deadline after {}ms",
@@ -184,7 +238,7 @@ pub(crate) async fn next_with_event_gap(
     }
 }
 
-/// A future that resolves when the overall stream deadline elapses, and never
+/// A future that resolves when the earliest deadline elapses, and never
 /// resolves when the deadline is disabled.
 pub(crate) fn deadline_timer(deadline_at: Option<tokio::time::Instant>) -> impl Future<Output = ()> {
     async move {
@@ -285,7 +339,7 @@ pub(crate) fn log_stream_stall(
         .warn("provider stream stalled; aborting the attempt", Some(fields));
 }
 
-/// Build the retryable stall failure that ends the attempt.
+/// Build the stall failure that ends the attempt.
 ///
 /// The message deliberately carries no content: no tool call from a stalled
 /// partial was ever executed, so re-issuing the request cannot replay work,
@@ -317,6 +371,10 @@ pub(crate) fn create_stream_stall_message(
     message.response_id = partial_message.and_then(|partial| partial.response_id.clone());
     let error_message = limit.error_message(elapsed, configured);
     message.error_message = Some(error_message.clone());
+    // Do not mark runaway tool generation as a retryable provider failure.
+    if matches!(limit, StreamStallLimit::ToolCallDeadline(_)) {
+        return message;
+    }
 
     let mut details = Map::new();
     details.insert("kind".to_string(), Value::String(KIND_STREAM_STALL.to_string()));

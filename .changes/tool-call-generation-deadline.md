@@ -1,0 +1,1 @@
+- Fixed unfinished tool calls consuming the entire response window. Each call now has three minutes to finish streaming its arguments. This limit does not apply to tool execution.
