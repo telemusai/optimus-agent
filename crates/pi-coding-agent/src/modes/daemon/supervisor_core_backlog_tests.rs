@@ -242,17 +242,15 @@ async fn core_supervisor_get_state_falls_back_when_worker_connection_is_dead() {
 // sessionActions through the supervisor's remap.
 // ---------------------------------------------------------------------------
 
-/// A scripted worker owning a real private socket: the supervisor sees a
-/// connected client it can forward `get_state` to, and the script decides
-/// whether that forward is answered or left to time out (saturation).
-struct GetStateWorker {
+/// A connected private socket that can withhold one kind of response.
+struct ScriptedWorker {
     worker: Arc<Worker>,
-    _client: Arc<DaemonWorkerClient>,
+    client: Arc<DaemonWorkerClient>,
     commands: Arc<Mutex<Vec<Value>>>,
     task: tokio::task::JoinHandle<()>,
 }
 
-impl Drop for GetStateWorker {
+impl Drop for ScriptedWorker {
     fn drop(&mut self) {
         if let Some(client) = self.worker.client.lock().unwrap().as_ref() {
             client.close_now();
@@ -261,10 +259,10 @@ impl Drop for GetStateWorker {
     }
 }
 
-async fn serve_get_state<S: AsyncRead + AsyncWrite + Unpin>(
+async fn serve_scripted_worker<S: AsyncRead + AsyncWrite + Unpin>(
     mut socket: S,
     answer: Value,
-    saturate: bool,
+    stall: Option<&'static str>,
     commands: Arc<Mutex<Vec<Value>>>,
 ) {
     let mut decoder = PrivateFrameDecoder::new();
@@ -278,21 +276,15 @@ async fn serve_get_state<S: AsyncRead + AsyncWrite + Unpin>(
         for frame in decoder.push(&buffer[..count]).unwrap() {
             let command: Value = serde_json::from_slice(&frame.payload).unwrap();
             commands.lock().unwrap().push(command.clone());
-            if command["type"].as_str() != Some("get_state") {
-                let response = json!({"type":"response","id":command["id"],"command":command["type"],"success":true,"data":null});
-                let frame = encode_private_frame(
-                    &json!({"kind":"outbound","outboundType":"response","requestId":command["id"],"payloadEncoding":"jsonl"}),
-                    response.to_string().as_bytes(),
-                ).unwrap();
-                socket.write_all(&frame).await.unwrap();
+            let kind = command["type"].as_str().unwrap();
+            if stall == Some(kind) {
+                // Advance time only once the real socket has delivered the stalled
+                // request. The multi-threaded get_state test measures wall time.
+                if kind != "get_state" { tokio::time::pause(); }
                 continue;
             }
-            if saturate {
-                // The saturated worker: the request is accepted and never
-                // answered, so the supervisor's bounded 5s forward fails.
-                continue;
-            }
-            let response = json!({"type":"response","id":command["id"],"command":"get_state","success":true,"data":answer});
+            let data = if matches!(kind, "get_state" | "attach") { &answer } else { &Value::Null };
+            let response = json!({"type":"response","id":command["id"],"command":kind,"success":true,"data":data});
             let frame = encode_private_frame(
                 &json!({"kind":"outbound","outboundType":"response","requestId":command["id"],"payloadEncoding":"jsonl"}),
                 response.to_string().as_bytes(),
@@ -302,7 +294,7 @@ async fn serve_get_state<S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
-async fn get_state_worker(fixture: &SupervisorFixture, name: &str, answer: Value, saturate: bool) -> GetStateWorker {
+async fn scripted_worker(fixture: &SupervisorFixture, name: &str, answer: Value, stall: Option<&'static str>) -> ScriptedWorker {
     let worker = add_descriptor_only_worker(fixture, name, name, &format!("token-{name}"), DAEMON_WORKER_LIFECYCLE_READY);
     let summary = SessionSummary {
         active_session_id: Some(name.to_string()),
@@ -326,7 +318,7 @@ async fn get_state_worker(fixture: &SupervisorFixture, name: &str, answer: Value
         let server = tokio::net::windows::named_pipe::ServerOptions::new().first_pipe_instance(true).create(&socket).unwrap();
         let task = tokio::spawn(async move {
             server.connect().await.unwrap();
-            serve_get_state(server, answer_for_task, saturate, captured).await;
+            serve_scripted_worker(server, answer_for_task, stall, captured).await;
         });
         (socket, task)
     };
@@ -336,7 +328,7 @@ async fn get_state_worker(fixture: &SupervisorFixture, name: &str, answer: Value
         let server = tokio::net::UnixListener::bind(&socket).unwrap();
         let task = tokio::spawn(async move {
             let (stream, _) = server.accept().await.unwrap();
-            serve_get_state(stream, answer_for_task, saturate, captured).await;
+            serve_scripted_worker(stream, answer_for_task, stall, captured).await;
         });
         (socket, task)
     };
@@ -344,7 +336,56 @@ async fn get_state_worker(fixture: &SupervisorFixture, name: &str, answer: Value
     client.connect(1_000).await.unwrap();
     worker.descriptor.lock().unwrap().socket_path = socket;
     *worker.client.lock().unwrap() = Some(Arc::clone(&client));
-    GetStateWorker { worker, _client: client, commands, task }
+    ScriptedWorker { worker, client, commands, task }
+}
+
+#[tokio::test]
+async fn core_supervisor_attach_healthy_worker_returns_snapshot_and_subscribes() {
+    let mut fixture = SupervisorFixture::new("core-attach-healthy").await;
+    let snapshot = json!({"messages":[{"role":"user","content":"hello"}]});
+    let worker = scripted_worker(&fixture, "healthy", json!({"snapshot":snapshot}), None).await;
+    let response = fixture.send(json!({"type":"attach","id":"a1","activeSessionId":"healthy"})).await;
+    assert_eq!(response["success"], true, "{response}");
+    assert_eq!(response["data"]["snapshot"], snapshot);
+    assert!(fixture.client.subscriptions.lock().unwrap().contains("healthy"));
+    let commands = worker.commands.lock().unwrap();
+    assert_eq!(commands[0]["type"], "attach");
+    assert_eq!(commands[1]["type"], "worker_subscribe");
+    fixture.supervisor.stopped.cancel();
+}
+
+#[tokio::test]
+async fn core_supervisor_attach_stalled_worker_times_out_and_rolls_back_membership() {
+    for stall in ["attach", "worker_subscribe"] {
+        let mut fixture = SupervisorFixture::new(stall).await;
+        let worker = scripted_worker(&fixture, "stalled", json!({"snapshot":{"messages":[]}}), Some(stall)).await;
+        fixture.client.subscriptions.lock().unwrap().insert("previous".to_string());
+        let request = if stall == "attach" {
+            json!({"type":"attach","id":"a2","activeSessionId":"stalled"})
+        } else {
+            json!({"type":"reattach","id":"a2","activeSessionId":"previous","targetActiveSessionId":"stalled"})
+        };
+        let bound = Duration::from_millis(if stall == "attach" {
+            WORKER_ATTACH_TIMEOUT_MS
+        } else {
+            WORKER_ATTACH_SUBSCRIBE_TIMEOUT_MS
+        });
+        let started = tokio::time::Instant::now();
+        let response = tokio::time::timeout(bound + Duration::from_secs(1), fixture.send(request)).await
+            .expect("supervisor must fail before the public attach timeout");
+        assert!(started.elapsed() >= bound, "premature failure: {response}");
+        tokio::time::resume();
+        assert_eq!(response["id"], "a2");
+        assert_eq!(response["success"], false, "{response}");
+        let error = response["error"].as_str().unwrap();
+        assert!(error.contains("Timed out") && error.contains("attach") && error.contains("retry"), "{error}");
+        assert_eq!(worker.commands.lock().unwrap().last().unwrap()["type"], stall);
+        assert!(worker.client.is_connected());
+        assert!(!fixture.client.subscriptions.lock().unwrap().contains("stalled"));
+        assert!(fixture.client.subscriptions.lock().unwrap().contains("previous"));
+        assert!(!fixture.client.attach_memberships.lock().unwrap().contains_key("stalled"));
+        fixture.supervisor.stopped.cancel();
+    }
 }
 
 /// The worker answered with real queued steering: the supervisor's remap must
@@ -371,7 +412,7 @@ async fn core_supervisor_get_state_forward_preserves_worker_session_actions() {
             "followUps": [{"text": "then summarize"}],
         },
     });
-    let worker = get_state_worker(&fixture, "queued-chat", answer, false).await;
+    let worker = scripted_worker(&fixture, "queued-chat", answer, None).await;
     let response = fixture.send(json!({"type":"get_state","id":"gs-authoritative","activeSessionId":"queued-chat"})).await;
     assert_eq!(response["success"], true, "{response}");
     assert_eq!(response["data"]["sessionId"], "session-queued-chat");
@@ -391,7 +432,7 @@ async fn core_supervisor_get_state_forward_preserves_worker_session_actions() {
 async fn core_supervisor_get_state_saturated_fallback_is_marked_stale() {
     let mut fixture = SupervisorFixture::new("core-get-state-saturated").await;
     let answer = json!({"sessionId": "session-saturated"});
-    let worker = get_state_worker(&fixture, "saturated-chat", answer, true).await;
+    let worker = scripted_worker(&fixture, "saturated-chat", answer, Some("get_state")).await;
     let started = std::time::Instant::now();
     let response = fixture.send(json!({"type":"get_state","id":"gs-saturated","activeSessionId":"saturated-chat"})).await;
     // The bounded forward must actually expire (5s) before the fallback runs.

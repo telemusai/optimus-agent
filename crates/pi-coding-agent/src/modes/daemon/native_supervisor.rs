@@ -52,7 +52,9 @@ use super::super::rlm_ledger::{
 };
 use super::super::daemon_socket::*;
 use super::super::daemon_supervisor_ownership::*;
-use super::super::daemon_worker_client::{DaemonWorkerClient, PrivateFrame};
+#[cfg(test)]
+use super::super::daemon_worker_client::WORKER_ATTACH_TIMEOUT_MS;
+use super::super::daemon_worker_client::{DaemonWorkerClient, PrivateFrame, WORKER_ATTACH_SUBSCRIBE_TIMEOUT_MS};
 use super::super::daemon_worker_protocol::*;
 use super::super::saved_session_info::serialize_saved_session_info;
 
@@ -1130,7 +1132,7 @@ impl Supervisor {
         // transaction. Never publish a connected-but-unsubscribed client.
         let result = async {
             self.authenticate(&client, &descriptor).await?;
-            self.subscribe_client(&client, &descriptor.root_active_session_id).await?;
+            self.subscribe_client(&client, &descriptor.root_active_session_id, REQUEST_TIMEOUT).await?;
             if !client.is_connected() { return Err("Session worker disconnected during subscribe".to_string()); }
             Ok(())
         }.await;
@@ -1145,15 +1147,18 @@ impl Supervisor {
         }
     }
     async fn subscribe(&self, worker: &Arc<Worker>, active: &str) -> Result<(), String> {
+        self.subscribe_with_timeout(worker, active, REQUEST_TIMEOUT).await
+    }
+    async fn subscribe_with_timeout(&self, worker: &Arc<Worker>, active: &str, timeout_ms: u64) -> Result<(), String> {
         let client = { worker.client.lock().unwrap().as_ref().cloned().ok_or("Session worker is not connected")? };
-        self.subscribe_client(&client, active).await?;
+        self.subscribe_client(&client, active, timeout_ms).await?;
         let current = worker.client.lock().unwrap();
         if current.as_ref().is_some_and(|current| Arc::ptr_eq(current, &client) && client.is_connected()) {
             *worker.subscribed_client.lock().unwrap() = Some(client);
         }
         Ok(())
     }
-    async fn subscribe_client(&self, client: &Arc<DaemonWorkerClient>, active: &str) -> Result<(), String> {
+    async fn subscribe_client(&self, client: &Arc<DaemonWorkerClient>, active: &str, timeout_ms: u64) -> Result<(), String> {
         let mut body = command("worker_subscribe");
         body.insert("activeSessionId".into(), json!(active));
         // Full snapshots avoid a private chunk cache at the public boundary.
@@ -1161,7 +1166,7 @@ impl Supervisor {
         let capabilities = if supports_ui { vec!["attach_snapshot", "event_sequence", "extension_ui"] } else { vec!["attach_snapshot", "event_sequence"] };
         body.insert("capabilities".into(), json!(capabilities));
         body.insert("supportsExtensionUi".into(), json!(supports_ui));
-        response_data(client.request_worker(body, REQUEST_TIMEOUT).await.map_err(|error| error.to_string())?).map(|_| ())
+        response_data(client.request_worker(body, timeout_ms).await.map_err(|error| error.to_string())?).map(|_| ())
     }
     /// `consumeWorkerRosterDelta(worker, payload, source)`.
     fn consume_worker_roster_delta(self: &Arc<Self>, worker: &Arc<Worker>, payload: &[u8]) {
@@ -3647,7 +3652,7 @@ impl Supervisor {
                     .or_else(|| snapshot.get("messages").and_then(Value::as_array).and_then(|messages| messages.iter().rev().find(|value| value.get("role").and_then(Value::as_str) == Some("assistant"))));
                 if let Some(message) = message.and_then(|value| serde_json::from_value(value.clone()).ok()) { worker.stream.lock().unwrap().seed(&active, message); }
             }
-            self.subscribe(&worker, &active).await?;
+            self.subscribe_with_timeout(&worker, &active, WORKER_ATTACH_SUBSCRIBE_TIMEOUT_MS).await?;
         }
         if chunked_attach && response.success {
             self.stream_cached_attach(&public, &active, &mut response).await?;
