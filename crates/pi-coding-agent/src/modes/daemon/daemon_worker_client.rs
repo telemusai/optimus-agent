@@ -23,6 +23,9 @@ use super::daemon_worker_protocol::{
     is_daemon_worker_frame_header, worker_command, DaemonPeerTransportTicket,
 };
 
+// Leave room under the default 30s client deadline for both worker replies.
+pub(super) const WORKER_ATTACH_TIMEOUT_MS: u64 = 20_000;
+pub(super) const WORKER_ATTACH_SUBSCRIBE_TIMEOUT_MS: u64 = 5_000;
 const FRAME_PREFIX_BYTES: usize = 8;
 pub const DEFAULT_PRIVATE_FRAME_MAX_HEADER_BYTES: usize = 1024 * 1024;
 pub const DEFAULT_PRIVATE_FRAME_MAX_PAYLOAD_BYTES: usize = 1024 * 1024 * 1024;
@@ -446,6 +449,13 @@ impl DaemonWorkerClient {
         timeout_ms: u64,
         _options: DaemonClientRequestOptions,
     ) -> DaemonClientResult<DaemonResponse> {
+        // The supervisor forwards both attach and reattach as attach. Use the
+        // pending request's own deadline so late replies are safely discarded.
+        let timeout_ms = if command.get("type").and_then(Value::as_str) == Some("attach") {
+            timeout_ms.min(WORKER_ATTACH_TIMEOUT_MS)
+        } else {
+            timeout_ms
+        };
         self.request_wire(command, timeout_ms).await
     }
 
@@ -593,11 +603,16 @@ impl DaemonWorkerClient {
             _ = tokio::time::sleep_until(deadline) => {
                 let pending = self.pending.lock().await.remove(&id);
                 if let Some(pending) = pending {
+                    let hint = match command_type.as_str() {
+                        "attach" | "worker_subscribe" if timeout_ms <= WORKER_ATTACH_TIMEOUT_MS => {
+                            ". Work may still be running; retry attaching in a moment."
+                        }
+                        _ => "",
+                    };
                     pending.settle(Err(DaemonClientError::Message(
                         DaemonWorkerProbeTimeoutError {
                             message: format!(
-                                "Timed out waiting for daemon worker response to {}",
-                                command_type
+                                "Timed out waiting for daemon worker response to {command_type}{hint}"
                             ),
                         }
                         .message,

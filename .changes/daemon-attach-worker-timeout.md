@@ -1,0 +1,1 @@
+- Opening or reconnecting to a chat now suggests retrying if its worker stops responding during attach, without stopping work in progress.
