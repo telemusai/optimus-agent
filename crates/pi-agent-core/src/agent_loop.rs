@@ -1414,8 +1414,7 @@ fn create_observed_callbacks(
 }
 
 /// The stall-watchdog abort path: stop the producer, log one structured
-/// warning, and finish the attempt as a retryable provider failure so the
-/// host's provider-retry policy can re-issue the request instead of hanging.
+/// warning, and finish the attempt without dispatching any partial calls.
 #[allow(clippy::too_many_arguments)]
 async fn abort_stalled_stream(
     context: &mut AgentContext,
@@ -1552,12 +1551,14 @@ async fn stream_assistant_response_inner(
         watchdog = watchdog.for_armed_turn(remaining);
     }
     let attempt_started = tokio::time::Instant::now();
-    let deadline_at = watchdog
+    let stream_deadline_at = watchdog
         .stream_deadline
         .map(|stream_deadline| attempt_started + stream_deadline);
     let mut last_event_at = attempt_started;
+    let mut tool_calls = crate::stream_watchdog::ToolCallDeadlines::default();
 
     loop {
+        let (deadline_at, deadline_limit) = tool_calls.effective_deadline(stream_deadline_at);
         // Checked before the select so a continuous event stream cannot starve
         // the deadline arm below.
         if deadline_at.is_some_and(|deadline_at| tokio::time::Instant::now() >= deadline_at) {
@@ -1572,7 +1573,7 @@ async fn stream_assistant_response_inner(
                 metrics,
                 observed,
                 &response,
-                crate::stream_watchdog::StreamStallLimit::StreamDeadline,
+                deadline_limit,
                 watchdog,
                 attempt_started,
                 last_event_at,
@@ -1592,18 +1593,14 @@ async fn stream_assistant_response_inner(
                     }
                     next = crate::stream_watchdog::next_with_event_gap(&response, watchdog.event_gap) => next,
                     _ = crate::stream_watchdog::deadline_timer(deadline_at) => {
-                        crate::stream_watchdog::WatchdogNext::Stall(
-                            crate::stream_watchdog::StreamStallLimit::StreamDeadline,
-                        )
+                        crate::stream_watchdog::WatchdogNext::Stall(deadline_limit)
                     }
                 }
             }
             None => tokio::select! {
                 next = crate::stream_watchdog::next_with_event_gap(&response, watchdog.event_gap) => next,
                 _ = crate::stream_watchdog::deadline_timer(deadline_at) => {
-                    crate::stream_watchdog::WatchdogNext::Stall(
-                        crate::stream_watchdog::StreamStallLimit::StreamDeadline,
-                    )
+                    crate::stream_watchdog::WatchdogNext::Stall(deadline_limit)
                 }
             },
         };
@@ -1628,12 +1625,22 @@ async fn stream_assistant_response_inner(
                 )
                 .await;
             }
-            crate::stream_watchdog::WatchdogNext::Event(next) => next,
+            crate::stream_watchdog::WatchdogNext::Event(next) => {
+                // A late ToolCallEnd can race the timer. Re-enter the expiry
+                // check before that event could disarm the deadline.
+                if matches!(deadline_limit, crate::stream_watchdog::StreamStallLimit::ToolCallDeadline(_))
+                    && deadline_at.is_some_and(|at| tokio::time::Instant::now() >= at)
+                {
+                    continue;
+                }
+                next
+            }
         };
         let Some(event) = next else {
             break;
         };
         last_event_at = tokio::time::Instant::now();
+        tool_calls.observe(&event, last_event_at);
         if request_metrics.first_event_at.is_none() {
             request_metrics.first_event_at = metric_now(config);
         }
@@ -4629,6 +4636,10 @@ mod tests {
     /// terminal `error`/`aborted`, like a connection that dies after the
     /// tool-call block: the call is in history but nothing ever ran it.
     fn tool_call_then_terminal_stream_fn(stop_reason: &'static str) -> StreamFn {
+        paced_tool_then_terminal(stop_reason, &[])
+    }
+
+    fn paced_tool_then_terminal(stop_reason: &'static str, deltas: &'static [&'static str]) -> StreamFn {
         Arc::new(move |model, _context, _options| {
             let api = model.api.clone();
             let provider = model.provider.clone();
@@ -4653,11 +4664,23 @@ mod tests {
                     content_index: 0,
                     partial: partial.clone(),
                 });
+                let interval = std::time::Duration::from_secs(50);
+                for &delta in deltas {
+                    tokio::time::sleep(interval).await;
+                    producer.push(AssistantMessageEvent::ToolCallDelta {
+                        content_index: 0,
+                        delta: delta.to_string(),
+                        partial: partial.clone(),
+                    });
+                }
                 producer.push(AssistantMessageEvent::ToolCallEnd {
                     content_index: 0,
                     tool_call,
                     partial: partial.clone(),
                 });
+                if !deltas.is_empty() {
+                    tokio::time::sleep(interval).await;
+                }
                 let mut terminal = partial;
                 terminal.stop_reason = stop_reason.to_string();
                 terminal.error_message = Some("provider stream failed".to_string());
@@ -4706,6 +4729,53 @@ mod tests {
                 })
             }),
             execution_mode: None,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tool_generation_deadline_ignores_deltas_and_disarms_on_end() {
+        use crate::stream_watchdog::testing::{EnvVarGuard, ENV_TESTS};
+        use crate::stream_watchdog::{STREAM_DEADLINE_MS_ENV, STREAM_EVENT_GAP_MS_ENV};
+        use pi_ai::types::STOP_REASON_ERROR;
+
+        let _guard = ENV_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let _gap = EnvVarGuard::set(STREAM_EVENT_GAP_MS_ENV, "60000".to_string());
+        let _deadline = EnvVarGuard::set(STREAM_DEADLINE_MS_ENV, "0".to_string());
+        // Deltas every 50s keep the gap alive. End at 200s is too late;
+        // End at 150s must let the actual provider error through at 200s.
+        let cases: [(&'static [&str], bool); 2] = [
+            (&["{", " ", " ", "}"], true),
+            (&["{", " ", "}"], false),
+        ];
+        for (deltas, expires) in cases {
+            let ran = Arc::new(AtomicBool::new(false));
+            let context = AgentContext {
+                system_prompt: String::new(),
+                messages: Vec::new(),
+                tools: Some(vec![contract_tool("never-runs", ran.clone())]),
+            };
+            let started = tokio::time::Instant::now();
+            let run = collect_run(
+                context,
+                AgentLoopConfig::new(contract_model()),
+                None,
+                paced_tool_then_terminal(STOP_REASON_ERROR, deltas),
+            )
+            .await;
+            let terminal = run.new_messages.iter().find_map(|message| match message {
+                AgentMessage::Message(Message::Assistant(assistant)) => Some(assistant),
+                _ => None,
+            }).expect("terminal assistant message");
+            assert_eq!(terminal.stop_reason, STOP_REASON_ERROR);
+            if expires {
+                assert_eq!(started.elapsed().as_secs(), 180);
+                assert!(terminal.error_message.as_deref().unwrap().contains("Tool call generation"));
+                assert!(terminal.content.is_empty());
+            } else {
+                assert_eq!(terminal.error_message.as_deref(), Some("provider stream failed"));
+            }
+            assert!(!ran.load(Ordering::SeqCst));
+            assert!(!run.events.iter().any(|e| matches!(e, AgentEvent::ToolExecutionStart { .. })));
         }
     }
 
