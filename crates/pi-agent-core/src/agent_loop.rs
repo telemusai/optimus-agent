@@ -35,6 +35,10 @@ use crate::types::{
     ToolExecutionMode,
 };
 
+#[path = "astra_action.rs"]
+mod astra_action;
+pub use astra_action::astra_action_recheck;
+
 pub type AgentEventSink = Arc<dyn Fn(AgentEvent) -> BoxFuture<'static, anyhow::Result<()>> + Send + Sync>;
 
 pub const ABORT_ERROR_MESSAGE: &str = "Request was aborted";
@@ -905,6 +909,8 @@ async fn run_loop(
     let mut request_index: u64 = 0;
     let mut pending_messages: Vec<AgentMessage> =
         poll_messages_unless_aborted(config.get_steering_messages.clone(), signal.as_ref()).await?;
+    let unsteered_prompt = pending_messages.is_empty();
+    let mut action_recheck = false;
 
     // `const shouldStopBeforeTurn = () => !firstTurn && (hook?.() ?? false)`.
     // Rust closures cannot hold a mutable borrow of the loop's `first_turn`, so
@@ -981,6 +987,7 @@ async fn run_loop(
                 emit,
                 &mut metric_state,
                 stream_fn.clone(),
+                std::mem::take(&mut action_recheck),
             )
             .await?;
             new_messages.push(AgentMessage::from(message.clone()));
@@ -1154,6 +1161,23 @@ async fn run_loop(
             }
             PostTurnResult::Completed(messages) => messages,
         };
+        // Only the trusted hook can opt in. A hold (empty), steering, or
+        // any normal continuation still takes precedence over a recheck.
+        if continuation_messages.len() == 1
+            && continuation_messages[0] == astra_action::recheck_marker()
+        {
+            if request_index == 1
+                && unsteered_prompt
+                && current_context.tools.as_ref().is_some_and(|tools| !tools.is_empty())
+                && astra_action::should_recheck(&config.model, new_messages)
+                && !signal.as_ref().is_some_and(CancellationToken::is_cancelled)
+                && !should_stop_before_turn(first_turn)
+            {
+                action_recheck = true;
+                continue;
+            }
+            break;
+        }
         if !continuation_messages.is_empty() {
             pending_messages = continuation_messages;
             continue;
@@ -1506,6 +1530,7 @@ async fn stream_assistant_response_inner(
     stream_function: StreamFn,
     llm_context: Context,
     provider_config: SimpleStreamOptions,
+    action_recheck: bool,
     request_metrics: &mut RequestMetricState,
     added_partial: &mut bool,
     logical_request_settlement: &Arc<AgentLoopLogicalRequestSettlement>,
@@ -1738,7 +1763,10 @@ async fn stream_assistant_response_inner(
                     ),
                     inference_state.as_ref(),
                 );
-                let final_message = finalize_source_capture(final_message, source_capture.as_ref(), config, signal).await;
+                let mut final_message = finalize_source_capture(final_message, source_capture.as_ref(), config, signal).await;
+                if action_recheck {
+                    astra_action::note_repeat(&mut final_message);
+                }
                 finish_request_metrics(
                     config,
                     metrics,
@@ -1790,7 +1818,10 @@ async fn stream_assistant_response_inner(
         ),
         inference_state.as_ref(),
     );
-    let final_message = finalize_source_capture(final_message, source_capture.as_ref(), config, signal).await;
+    let mut final_message = finalize_source_capture(final_message, source_capture.as_ref(), config, signal).await;
+    if action_recheck {
+        astra_action::note_repeat(&mut final_message);
+    }
     finish_request_metrics(
         config,
         metrics,
@@ -2642,6 +2673,7 @@ async fn stream_assistant_response(
     emit: &AgentEventSink,
     metric_loop_state: &mut AgentLoopMetricState,
     stream_fn: Option<StreamFn>,
+    action_recheck: bool,
 ) -> anyhow::Result<AssistantMessage> {
     let metrics = config.performance_metrics.clone();
     let use_configured_correlation = !metric_loop_state.configured_logical_request_consumed;
@@ -2762,14 +2794,16 @@ async fn stream_assistant_response(
     }
     .or_else(|| config.stream_options.stream.api_key.clone());
 
+    let mut system_prompt = config
+        .get_system_prompt
+        .as_ref()
+        .map(|hook| hook())
+        .unwrap_or_else(|| context.system_prompt.clone());
+    if action_recheck {
+        system_prompt.push_str(astra_action::REMINDER);
+    }
     let llm_context = Context {
-        system_prompt: Some(
-            config
-                .get_system_prompt
-                .as_ref()
-                .map(|hook| hook())
-                .unwrap_or_else(|| context.system_prompt.clone()),
-        ),
+        system_prompt: Some(system_prompt),
         messages: llm_messages,
         tools: context.tools.as_ref().map(|tools| {
             tools
@@ -2872,6 +2906,7 @@ delivery)."
         stream_function,
         llm_context,
         provider_config,
+        action_recheck,
         &mut request_metrics,
         &mut added_partial,
         &logical_request_settlement,

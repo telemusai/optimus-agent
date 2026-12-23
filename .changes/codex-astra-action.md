@@ -1,0 +1,1 @@
+- Fixed a Codex Astra case where the agent promised immediate work but stopped without calling a tool. The agent now rechecks the request once and reports if it repeats the promise.
