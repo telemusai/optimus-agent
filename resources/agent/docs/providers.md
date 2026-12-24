@@ -56,6 +56,20 @@ Subscription requests identify as Claude Code. Using this identity in Optimus ma
 - Press Enter for github.com, or enter your GitHub Enterprise Server domain
 - If you get "model not supported", enable it in VS Code: Copilot Chat → model selector → select model → "Enable"
 
+With a direct GitHub Copilot login and model selected, run `/copilot-context`
+(or `/copilot-context status`) to query the account's model catalog and compare
+available prompt budgets with the active limit. Status does not change the model.
+Use `/copilot-context long_context` to opt in when the catalog advertises a larger
+prompt budget. Longer prompts may cost more. `/copilot-context default` applies
+the catalog's standard budget. Missing tiers or errors leave the selection unchanged.
+
+This sets a local budget, not a server-side mode. It affects the current chat's
+model until the model is reselected or refreshed, or the session is reloaded. It does not change
+saved defaults. Explicit limits in `models.json` still apply. Automatic compaction
+uses the effective input limit and existing settings, up to 250,000 tokens. For
+example, a 200,000-token prompt limit with the default 16,384-token reserve triggers
+compaction at 183,616 tokens. No tier lookup runs unless you use the command.
+
 ## Kiro
 
 The experimental native `kiro` provider uses Kiro's streaming API while Optimus owns the conversation, execution mode and tools. It is a community compatibility integration, informed by [pi-kiro](https://github.com/hongyilyu/pi-kiro), [pi-kiro-api](https://github.com/satiyap/pi-kiro-api) and [pi-provider-kiro](https://github.com/mikeyobrien/pi-provider-kiro). It does not use an ACP or CLI agent bridge. See the bundled [third-party notices](kiro-notices.txt).

@@ -35,6 +35,8 @@ mod git_state;
 #[cfg(test)]
 #[path = "agent_session/rlm_result_delivery_tests.rs"]
 mod rlm_result_delivery_tests;
+#[path = "agent_session/copilot_context.rs"]
+mod copilot_context;
 #[path = "agent_session/runtime_members.rs"]
 mod runtime_members;
 #[path = "agent_session/deleted_children.rs"]
@@ -2699,6 +2701,7 @@ pub struct AgentSession {
     session_input_pump: Mutex<futures::future::Shared<BoxFuture<Result<(), String>>>>,
     session_input_pump_requested: AtomicBool,
     session_input_pump_epoch: AtomicU64,
+    copilot_context_tier: Mutex<Option<&'static str>>,
     /// ROOT blocker-1: registered once; the bridge calls it on hint changes.
     hint_listener_registered: AtomicBool,
     /// At most one exact prompt projection plus its pre-projection composition.
@@ -3121,6 +3124,7 @@ impl AgentSession {
             session_input_pump: Mutex::new(async { Ok(()) }.boxed().shared()),
             session_input_pump_requested: AtomicBool::new(false),
             session_input_pump_epoch: AtomicU64::new(0),
+            copilot_context_tier: Mutex::new(None),
             hint_listener_registered: AtomicBool::new(false),
             owned_skill_hint_projection: Mutex::new(None),
             session_input_arrival_epoch: AtomicU64::new(0),
@@ -12847,6 +12851,9 @@ async fn sender_queue_idle_tick(
                     display_result = false;
                 }
             }
+            "copilot-context" => {
+                result_text = Some(self.copilot_context_command(&input.base.command.args, epoch).await?);
+            }
             "goal" => {
                 self.handle_goal_slash_command(&input.base.text).await?;
                 let goal = self.goal_state();
@@ -14264,9 +14271,13 @@ async fn sender_queue_idle_tick(
         let previous = self.agent.state().model;
         let thinking_level = self.get_thinking_level_for_model_switch(None);
         let service_tier = self.get_service_tier_for_model_switch();
-        let mut state = self.agent.state();
-        state.model = model.clone();
-        self.agent.set_state(state);
+        {
+            let mut tier = self.copilot_context_tier.lock().unwrap();
+            let mut state = self.agent.state();
+            state.model = model.clone();
+            self.agent.set_state(state);
+            *tier = None;
+        }
         // `appendModelChange` then settings, matching the TypeScript order.
         let _ = self
             .session_manager
@@ -20526,6 +20537,9 @@ impl AgentSession {
 mod post_compaction_continuation_tests {
     use super::*;
 
+    mod copilot_context_tests {
+        include!("agent_session/copilot_context_tests.rs");
+    }
     mod compaction_persist_lock_tests {
         include!("agent_session/compaction_persist_lock_tests.rs");
     }
