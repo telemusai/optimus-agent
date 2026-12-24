@@ -685,10 +685,6 @@ Optimus builds on [Prime Agent](https://github.com/PrimeIntellect-ai/prime-agent
 
 The project retains that lineage while developing its own runtime, integrations, and operating model. Original copyright notices are preserved.
 
-## License
-
-[MIT](https://github.com/telemusai/optimus-agent/blob/main/LICENSE).
-
 ## Citation
 
 If you use Optimus Agent in your research, please cite [The Unified Agent Hypothesis: Toward Synergistic Memory, Communication, and Coordination](https://doi.org/10.5281/zenodo.25596972):
@@ -706,3 +702,7 @@ If you use Optimus Agent in your research, please cite [The Unified Agent Hypoth
   note = {Preprint}
 }
 ```
+
+## License
+
+[MIT](https://github.com/telemusai/optimus-agent/blob/main/LICENSE).
