@@ -1,0 +1,1 @@
+- Added a per-child Fast override for Python and native subagent spawns. Omit `fast` to keep inheriting the parent’s service tier.

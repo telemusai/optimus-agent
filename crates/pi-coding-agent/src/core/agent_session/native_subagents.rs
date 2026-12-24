@@ -18,6 +18,7 @@ impl AgentSession {
                     "name":{"type":"string","description":"Optional unique child name for spawn."},
                     "model":{"type":"string","description":"Optional provider/model selector for spawn; defaults to the parent model."},
                     "thinking":{"type":"string","description":"Optional thinking level for spawn."},
+                    "fast":{"type":"boolean","description":"Optional Fast override for spawn: true requests priority on a supported child model; false requests default. Omit to inherit."},
                     "targets":{"type":"array","items":{"type":"string"},"description":"Child ids or names for collect; omit to collect all direct children."},
                     "timeout_ms":{"type":"integer","minimum":0,"maximum":60000,"description":"collect wait, default 0; reaching it does not cancel children."}
                 }, "required":["action"]
@@ -31,7 +32,7 @@ impl AgentSession {
                     if signal.is_cancelled() { return Err(anyhow::anyhow!("Subagent call cancelled")); }
                     let action = args.get("action").and_then(Value::as_str).unwrap_or("");
                     let allowed: &[&str] = match action {
-                        "spawn" => &["action", "prompt", "name", "model", "thinking"],
+                        "spawn" => &["action", "prompt", "name", "model", "thinking", "fast"],
                         "list" => &["action"],
                         "collect" => &["action", "targets", "timeout_ms"],
                         _ => return Err(anyhow::anyhow!("action must be spawn, list or collect")),
@@ -44,9 +45,13 @@ impl AgentSession {
                             "spawn" => {
                                 let prompt = args.get("prompt").and_then(Value::as_str).filter(|s| !s.trim().is_empty())
                                     .ok_or_else(|| anyhow::anyhow!("spawn requires a non-empty prompt"))?;
-                                let kwargs = ["name", "model", "thinking"].into_iter()
+                                let mut kwargs: Map<String, Value> = ["name", "model", "thinking"].into_iter()
                                     .filter_map(|key| args.get(key).map(|value| (key.into(), value.clone())))
                                     .collect();
+                                if let Some(value) = args.get("fast") {
+                                    let fast = value.as_bool().ok_or_else(|| anyhow::anyhow!("fast must be a boolean"))?;
+                                    kwargs.insert("serviceTier".into(), (if fast { "priority" } else { "default" }).into());
+                                }
                                 Ok(serde_json::to_value(session.start_rlm_child_run(prompt, &kwargs, None).await.map_err(anyhow::Error::msg)?)?)
                             }
                             "list" => Ok(serde_json::to_value(session.list_rlm_subagents().await.map_err(anyhow::Error::msg)?)?),

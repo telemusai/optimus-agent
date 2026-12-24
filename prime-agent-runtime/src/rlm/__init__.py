@@ -144,9 +144,18 @@ async def run(prompt: str, **kwargs: Any) -> RLMSpawnHandle:
     ``model`` selects a child with an exact ``provider/model`` selector.
     ``thinking`` sets the child reasoning level (e.g. 'off', 'low', 'medium', 'high');
     defaults to the parent level; levels invalid for the resolved model fail the spawn.
+    ``fast=True`` requests priority service for this child; ``fast=False`` requests
+    the default tier. Omit ``fast`` to inherit the parent service tier.
     """
     if not isinstance(prompt, str):
         raise TypeError(f"prompt must be str, got {type(prompt).__name__}")
+    if "serviceTier" in kwargs:
+        raise TypeError("serviceTier is internal; use fast=True or fast=False")
+    if "fast" in kwargs:
+        fast = kwargs.pop("fast")
+        if not isinstance(fast, bool):
+            raise TypeError(f"fast must be bool, got {type(fast).__name__}")
+        kwargs["serviceTier"] = "priority" if fast else "default"
     payload = await host_request("rlm.run", {"prompt": prompt, "kwargs": kwargs})
     return _spawn_handle_from_payload(payload)
 

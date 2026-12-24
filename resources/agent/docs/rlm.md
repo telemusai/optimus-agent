@@ -70,7 +70,22 @@ handle = await rlm("Review the authentication flow for security issues", name="a
 print(handle.rlm_child_id, handle.name, handle.session_dir, handle.model)
 ```
 
-The call returns immediately after task admission with a child handle; it never waits for or returns the child's answer. The TypeScript host creates a normal child `AgentSession` with an independent context and session directory. The child inherits the parent model, provider configuration, skills, tools, retry policy, and resource loader unless the call requests another configured model.
+The call returns immediately after task admission with a child handle; it never waits for or returns the child's answer. The host creates a normal child `AgentSession` with an independent context and session directory. The child inherits the parent model, provider configuration, skills, tools, retry policy, and resource loader unless the call requests another configured model.
+
+A Gemini parent can keep its default speed and request Fast (priority service) for a Codex child with High reasoning. With the Codex model configured, use:
+
+```python
+review = await rlm(
+    "Review the proposed changes",
+    model="openai-codex/gpt-6.3-astra",
+    thinking="high",
+    fast=True,
+)
+```
+
+`fast` sets the child’s service tier, not its model or reasoning level. Use `fast=False` to request the default tier even if the parent uses Fast. Omit `fast` to inherit the parent’s effective tier. The override does not change the parent, its other children, or any saved global settings. The child keeps its tier for follow-ups. If the selected child model does not support Fast, `fast=True` fails the spawn.
+
+The native `subagent` tool accepts the same optional `fast` boolean on `spawn` only (`true` for priority, `false` for default).
 
 Spawn independent children in separate calls and end the turn instead of awaiting completion:
 

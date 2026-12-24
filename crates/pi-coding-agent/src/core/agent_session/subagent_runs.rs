@@ -421,7 +421,7 @@ impl AgentSession {
             .flatten();
         let mut unsupported: Vec<_> = kwargs
             .keys()
-            .filter(|key| !matches!(key.as_str(), "name" | "model" | "thinking"))
+            .filter(|key| !matches!(key.as_str(), "name" | "model" | "thinking" | "serviceTier"))
             .cloned()
             .collect();
         if !unsupported.is_empty() {
@@ -459,6 +459,14 @@ impl AgentSession {
         }
         .await;
         let model = selection?.model;
+        let service_tier = match kwargs.get("serviceTier").map(Value::as_str) {
+            None => self.service_tier(),
+            Some(Some("priority")) if !supports_fast_mode(&model) => {
+                return Err(format!("Fast is not supported by model \"{}/{}\"", model.provider, model.id));
+            }
+            Some(Some(tier @ ("default" | "priority"))) => Some(Some(tier.to_string())),
+            _ => return Err("rlm.run serviceTier must be default or priority".to_string()),
+        };
         if let Some(thinking) = requested_thinking {
             let supported = get_supported_thinking_levels(&model);
             if !supported
@@ -507,6 +515,7 @@ impl AgentSession {
                 prompt: prompt.into(),
                 session_name: name.clone(),
                 session_dir: session_dir.clone(),
+                service_tier,
                 thinking_level: Some(requested_thinking.unwrap_or_else(|| {
                     clamp_thinking_level_for_model(&model, self.thinking_level())
                 })),
