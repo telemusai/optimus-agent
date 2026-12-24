@@ -1744,7 +1744,7 @@ impl AgentSession {
             session_dir: options.session_dir,
             model: options.model,
             thinking_level,
-            service_tier: self.service_tier(),
+            service_tier: options.service_tier,
             scoped_models: self
                 .scoped_models
                 .iter()

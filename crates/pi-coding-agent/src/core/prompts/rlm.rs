@@ -235,7 +235,7 @@ pub fn build_rlm_prompt(options: &RlmPromptOptions) -> String {
             "Choose a stable child name with `await rlm('sub-task', name='api-reviewer')`; names must be unique among siblings. If omitted, the host generates a readable unique name.".to_string(),
         );
         parts.push(
-            "A child inherits your model. If a different model is explicitly requested, use `await rlm.find_models(...)` and an exact returned selector. An unavailable requested model fails spawn; decide whether to retry or omit `model`. Children also inherit your thinking level; the `thinking` option overrides it with any level the resolved child model supports, and an unsupported level fails spawn.".to_string(),
+            "A child inherits your model. If a different model is explicitly requested, use `await rlm.find_models(...)` and an exact returned selector. An unavailable requested model fails spawn; decide whether to retry or omit `model`. Children also inherit your thinking level; the `thinking` option overrides it with any level the resolved child model supports, and an unsupported level fails spawn. Omit `fast` to inherit the service tier, use `fast=True` for priority on a supported child model, or `fast=False` for default speed.".to_string(),
         );
         if has_agent_message {
             parts.push(

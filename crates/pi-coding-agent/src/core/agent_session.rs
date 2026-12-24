@@ -18658,6 +18658,7 @@ pub struct RlmSubagentRuntimeOptionsInput {
     pub session_dir: String,
     pub model: Model,
     pub thinking_level: Option<ThinkingLevel>,
+    pub service_tier: ServiceTier,
     pub spawn_code: Option<String>,
     pub spawned_by_request_id: Option<String>,
 }
