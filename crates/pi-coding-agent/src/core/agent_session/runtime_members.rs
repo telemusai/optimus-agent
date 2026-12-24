@@ -535,7 +535,7 @@ fn build_provider_actions(weak: Weak<AgentSession>) -> ProviderActions {
             .lock()
             .unwrap()
             .register_provider(&name, input);
-        session.refresh_current_model_from_registry();
+        session.refresh_current_model_from_registry(&name);
     });
     let unregister_weak = weak;
     let unregister_provider = Arc::new(move |name: String| {
@@ -547,7 +547,7 @@ fn build_provider_actions(weak: Weak<AgentSession>) -> ProviderActions {
             .lock()
             .unwrap()
             .unregister_provider(&name);
-        session.refresh_current_model_from_registry();
+        session.refresh_current_model_from_registry(&name);
     });
     ProviderActions {
         register_provider: Some(register_provider),
@@ -709,7 +709,7 @@ impl AgentSession {
         }
     }
 
-    pub(super) fn refresh_current_model_from_registry(self: &Arc<Self>) {
+    pub(super) fn refresh_current_model_from_registry(self: &Arc<Self>, changed_provider: &str) {
         if let Some(current) = self.model() {
             if let Some(model) = self
                 .model_registry
@@ -717,9 +717,14 @@ impl AgentSession {
                 .unwrap()
                 .find(&current.provider, &current.id)
             {
+                let mut tier = self.copilot_context_tier.lock().unwrap();
                 let mut state = self.agent.state();
+                if state.model != current || (tier.is_some() && current.provider != changed_provider) {
+                    return;
+                }
                 state.model = model;
                 self.agent.set_state(state);
+                *tier = None;
             }
         }
     }
@@ -4457,7 +4462,11 @@ impl AgentSession {
     /// `getContextUsage()` (agent-session.ts:12943-12987).
     pub fn get_context_usage(&self) -> Option<ContextUsage> {
         let model = self.model()?;
-        let context_window = model.context_window;
+        let context_window = if model.provider == "github-copilot" && self.copilot_context_tier.lock().unwrap().is_some() {
+            get_model_input_limit(&model)
+        } else {
+            model.context_window
+        };
         if context_window <= 0.0 {
             return None;
         }

@@ -5,6 +5,7 @@ pub mod cache_pricing;
 pub mod cli_entry;
 pub mod compaction;
 pub mod copilot_client_version;
+pub mod copilot_context;
 pub mod env_api_keys;
 pub mod inference_attachment;
 #[path = "mod.rs"]

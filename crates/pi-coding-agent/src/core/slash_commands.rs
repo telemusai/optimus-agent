@@ -26,7 +26,7 @@ pub struct SlashCommandInfo {
     pub source_info: SourceInfo,
 }
 
-pub const SESSION_SLASH_COMMAND_NAMES: [&str; 5] = ["compact", "refine", "goal", "autonomous", "mode"];
+pub const SESSION_SLASH_COMMAND_NAMES: [&str; 6] = ["compact", "refine", "goal", "autonomous", "mode", "copilot-context"];
 
 pub type SessionSlashCommandName = String;
 
@@ -356,6 +356,12 @@ fn canonical_builtin_slash_commands() -> Vec<BuiltinSlashCommand> {
         "Compact the session context; optional instructions focus the summary".to_string(),
         Some("[instructions]"),
         None,
+    );
+    push(
+        "copilot-context",
+        "Check or select the GitHub Copilot prompt budget for this chat".to_string(),
+        Some("[status|default|long_context]"),
+        Some(true),
     );
     push(
         "refine",
@@ -769,7 +775,8 @@ mod tests {
 
     #[test]
     fn session_slash_command_names_are_fixed() {
-        assert_eq!(SESSION_SLASH_COMMAND_NAMES, ["compact", "refine", "goal", "autonomous", "mode"]);
+        assert_eq!(SESSION_SLASH_COMMAND_NAMES, ["compact", "refine", "goal", "autonomous", "mode", "copilot-context"]);
+        assert_eq!(parse_session_slash_command("/copilot-context long_context").unwrap().args, "long_context");
         assert!(is_session_slash_command_name("goal"));
         assert!(!is_session_slash_command_name("model"));
     }

@@ -1,0 +1,1 @@
+- Added `/copilot-context` to check and select available GitHub Copilot prompt budgets for the current chat.

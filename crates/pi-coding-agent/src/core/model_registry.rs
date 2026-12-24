@@ -1257,6 +1257,8 @@ pub struct ModelRegistry {
     last_provider_auth_source_tokens: HashMap<String, AuthSourceToken>,
     model_request_headers: IndexMap<String, IndexMap<String, String>>,
     registered_providers: IndexMap<String, ProviderConfigInput>,
+    // Keep explicit limits distinct from bundled defaults when applying an account tier.
+    pub(crate) copilot_context_caps: HashMap<String, (Option<f64>, Option<f64>)>,
     authorized_private_prime_inference_model_ids: HashSet<String>,
     authorized_private_prime_inference_models: Vec<Model>,
     authorized_private_prime_inference_team_id: Option<String>,
@@ -1524,6 +1526,7 @@ impl ModelRegistry {
             last_provider_auth_source_tokens: HashMap::new(),
             model_request_headers: IndexMap::new(),
             registered_providers: IndexMap::new(),
+            copilot_context_caps: HashMap::new(),
             authorized_private_prime_inference_model_ids: HashSet::new(),
             authorized_private_prime_inference_models: Vec::new(),
             authorized_private_prime_inference_team_id: None,
@@ -1662,6 +1665,7 @@ impl ModelRegistry {
 
 impl ModelRegistry {
     fn load_models(&mut self) {
+        self.copilot_context_caps.clear();
         let models_json_path = self.models_json_path.clone();
         let custom = match models_json_path.as_deref() {
             Some(path) => self.load_custom_models(path),
@@ -1884,6 +1888,14 @@ impl ModelRegistry {
                 provider_config.auth_header,
             );
 
+            if provider_name == "github-copilot" {
+                for (id, limits) in provider_config.model_overrides.iter().flatten() {
+                    self.copilot_context_caps.insert(id.clone(), (limits.context_window, limits.max_input_tokens));
+                }
+                for model in provider_config.models.iter().flatten() {
+                    self.copilot_context_caps.insert(model.id.clone(), (model.context_window, model.max_input_tokens));
+                }
+            }
             if let Some(per_model) = &provider_config.model_overrides {
                 model_overrides.insert(provider_name.clone(), per_model.clone());
                 for (model_id, model_override) in per_model {
