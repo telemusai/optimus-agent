@@ -7518,7 +7518,22 @@ async fn sender_queue_idle_tick(
         {
             return Ok(Vec::new());
         }
-        Ok(Vec::new())
+        // Only opt in on an idle root session. An empty result on any of the
+        // earlier paths is a hold, not permission to retry.
+        let recheck = pi_agent_core::agent_loop::astra_action_recheck(&context);
+        if recheck.is_empty()
+            || self.rlm_depth != 0
+            || goal_snapshot.objective.is_some()
+            || self.has_unsettled_rlm_quiescence_work()
+            || self.has_live_background_bash_handles()
+            || self.queued_action_count() > 0
+            || self.session_input_arrival_epoch.load(Ordering::SeqCst) != arrival_epoch
+            || self.should_stop_before_turn()
+            || signal.as_ref().is_some_and(CancellationToken::is_cancelled)
+        {
+            return Ok(Vec::new());
+        }
+        Ok(recheck)
     }
 
     /// `_agentMessageOutcome`.
