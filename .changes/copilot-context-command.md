@@ -1,0 +1,1 @@
+- Fixed silent `/copilot-context` failures. Status shows local limits when Copilot lookup fails, and `default` can restore the original chat limits without a live catalog.

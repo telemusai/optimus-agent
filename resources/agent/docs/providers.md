@@ -61,7 +61,13 @@ With a direct GitHub Copilot login and model selected, run `/copilot-context`
 available prompt budgets with the active limit. Status does not change the model.
 Use `/copilot-context long_context` to opt in when the catalog advertises a larger
 prompt budget. Longer prompts may cost more. `/copilot-context default` applies
-the catalog's standard budget. Missing tiers or errors leave the selection unchanged.
+the catalog's standard budget.
+
+If Copilot rejects the Optimus client or lookup fails, status shows the local
+model, active selection and effective input limit. Live tiers are unknown, and
+`long_context` cannot be enabled. After a successful selection, `default` can
+instead restore the original configured limits on the same model. This local
+reset does not verify the account's default. Other failures leave limits unchanged.
 
 This sets a local budget, not a server-side mode. It affects the current chat's
 model until the model is reselected or refreshed, or the session is reloaded. It does not change
