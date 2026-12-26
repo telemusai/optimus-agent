@@ -31,29 +31,49 @@ fn catalog_url(access_token: &str) -> Result<String, String> {
     }
 }
 
+fn catalog_request(access_token: &str) -> Result<reqwest::RequestBuilder, String> {
+    let url = catalog_url(access_token)?;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(5))
+        .build()
+        .map_err(|_| REQUEST_FAILED)?;
+    Ok(client
+        .get(url)
+        .bearer_auth(access_token)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .header(
+            reqwest::header::USER_AGENT,
+            concat!("optimus-agent/", env!("CARGO_PKG_VERSION")),
+        )
+        .header(
+            "Editor-Version",
+            concat!("optimus/", env!("CARGO_PKG_VERSION")),
+        )
+        .header("OpenAI-Intent", "model-access")
+        .header("X-GitHub-Api-Version", "2025-05-01"))
+}
+
+fn catalog_error(status: reqwest::StatusCode) -> String {
+    match status {
+        reqwest::StatusCode::BAD_REQUEST => {
+            "GitHub Copilot rejected the Optimus catalog request (HTTP 400).".into()
+        }
+        _ => format!("{REQUEST_FAILED} (HTTP {})", status.as_u16()),
+    }
+}
+
 /// Use the short-lived Copilot access token, never the GitHub refresh token.
 pub async fn fetch_copilot_context_tiers(
     access_token: &str,
     model_id: &str,
 ) -> Result<CopilotContextTiers, String> {
-    let url = catalog_url(access_token)?;
-    let mut response = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(5))
-        .user_agent(concat!("optimus-agent/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|_| REQUEST_FAILED)?
-        .get(url)
-        .bearer_auth(access_token)
-        .header(reqwest::header::ACCEPT, "application/json")
+    let mut response = catalog_request(access_token)?
         .send()
         .await
         .map_err(|_| REQUEST_FAILED)?;
     if !response.status().is_success() {
-        return Err(format!(
-            "{REQUEST_FAILED} (HTTP {})",
-            response.status().as_u16()
-        ));
+        return Err(catalog_error(response.status()));
     }
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| REQUEST_FAILED)? {
@@ -149,6 +169,33 @@ mod tests {
 
     fn parse(body: &Value) -> Result<CopilotContextTiers, String> {
         parse_copilot_context_tiers(body, "test-model")
+    }
+
+    #[test]
+    fn catalog_uses_optimus_identity_and_model_access_metadata() {
+        let request = catalog_request("fixture").unwrap().build().unwrap();
+        assert_eq!(request.method(), reqwest::Method::GET);
+        assert_eq!(
+            request.url().as_str(),
+            "https://api.individual.githubcopilot.com/models"
+        );
+        let headers = request.headers();
+        assert_eq!(headers["accept"], "application/json");
+        assert_eq!(headers["authorization"], "Bearer fixture");
+        assert_eq!(
+            headers["user-agent"],
+            concat!("optimus-agent/", env!("CARGO_PKG_VERSION"))
+        );
+        assert_eq!(
+            headers["editor-version"],
+            concat!("optimus/", env!("CARGO_PKG_VERSION"))
+        );
+        assert_eq!(headers["openai-intent"], "model-access");
+        assert_eq!(headers["x-github-api-version"], "2025-05-01");
+        assert!(!headers.contains_key("editor-plugin-version"));
+        assert!(!headers.contains_key("copilot-integration-id"));
+        assert!(catalog_error(reqwest::StatusCode::BAD_REQUEST)
+            .contains("Optimus catalog request (HTTP 400)"));
     }
 
     #[test]

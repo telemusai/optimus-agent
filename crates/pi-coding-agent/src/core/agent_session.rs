@@ -2697,7 +2697,8 @@ pub struct AgentSession {
     session_input_pump: Mutex<futures::future::Shared<BoxFuture<Result<(), String>>>>,
     session_input_pump_requested: AtomicBool,
     session_input_pump_epoch: AtomicU64,
-    copilot_context_tier: Mutex<Option<&'static str>>,
+    copilot_context_tier: Mutex<Option<copilot_context::Selection>>,
+    copilot_catalog: copilot_context::CatalogFetch,
     /// ROOT blocker-1: registered once; the bridge calls it on hint changes.
     hint_listener_registered: AtomicBool,
     /// At most one exact prompt projection plus its pre-projection composition.
@@ -3015,6 +3016,13 @@ fn normalize_restore_failure_reason(reason: &str) -> String {
 impl AgentSession {
     /// `constructor(config: AgentSessionConfig)`.
     pub fn new(config: AgentSessionConfig) -> Result<Arc<Self>, String> {
+        Self::with_copilot_catalog(config, copilot_context::fetch_catalog)
+    }
+
+    fn with_copilot_catalog(
+        config: AgentSessionConfig,
+        copilot_catalog: copilot_context::CatalogFetch,
+    ) -> Result<Arc<Self>, String> {
         let header_rlm_depth = config
             .session_manager
             .lock()
@@ -3113,6 +3121,7 @@ impl AgentSession {
             session_input_pump_requested: AtomicBool::new(false),
             session_input_pump_epoch: AtomicU64::new(0),
             copilot_context_tier: Mutex::new(None),
+            copilot_catalog,
             hint_listener_registered: AtomicBool::new(false),
             owned_skill_hint_projection: Mutex::new(None),
             session_input_arrival_epoch: AtomicU64::new(0),
@@ -12818,7 +12827,13 @@ async fn sender_queue_idle_tick(
                 }
             }
             "copilot-context" => {
-                result_text = Some(self.copilot_context_command(&input.base.command.args, epoch).await?);
+                match self
+                    .copilot_context_command(&input.base.command.args, epoch)
+                    .await
+                {
+                    Ok(text) => result_text = Some(text),
+                    Err(error) => return self.handle_queued_session_command_failure(&input, &error),
+                }
             }
             "goal" => {
                 self.handle_goal_slash_command(&input.base.text).await?;
@@ -20718,6 +20733,14 @@ mod post_compaction_continuation_tests {
         mcp_manager: Option<Arc<Mutex<crate::core::mcp::mcp_manager::McpManager>>>,
         prewarm_ipython_kernel: bool,
     ) -> Arc<AgentSession> {
+        AgentSession::new(test_session_config(agent, mcp_manager, prewarm_ipython_kernel)).unwrap()
+    }
+
+    fn test_session_config(
+        agent: Arc<ScriptedAgent>,
+        mcp_manager: Option<Arc<Mutex<crate::core::mcp::mcp_manager::McpManager>>>,
+        prewarm_ipython_kernel: bool,
+    ) -> AgentSessionConfig {
         let cwd = std::env::temp_dir().to_string_lossy().to_string();
         let settings = Arc::new(Mutex::new(
             crate::core::settings_manager::SettingsManager::in_memory(
@@ -20750,7 +20773,7 @@ mod post_compaction_continuation_tests {
                 ..Default::default()
             },
         ));
-        let session = AgentSession::new(AgentSessionConfig {
+        AgentSessionConfig {
             agent: agent as Arc<dyn AgentHandle>,
             session_manager: Arc::new(Mutex::new(manager)),
             settings_manager: settings,
@@ -20789,9 +20812,7 @@ mod post_compaction_continuation_tests {
             auto_refine_reviewer: None,
             serialized_refine: None,
             initial_goal: None,
-        })
-        .unwrap();
-        session
+        }
     }
 
     fn user_message(text: &str) -> AgentMessage {
