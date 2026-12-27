@@ -99,7 +99,7 @@ class _NullWriter:
 
 def cas_state_present(root: str) -> bool:
     """True for any filesystem entry at the v2 root, including broken links."""
-    return os.path.lexists(root)
+    return os.path.lexists(_os_path(root))
 
 
 def cas_root_for_legacy_path(path: str) -> str:
@@ -134,6 +134,40 @@ def _safe_str(error: BaseException) -> str:
         return "<exception str() failed>"
 
 
+# Classic Windows APIs reject long paths: directory creation fails from 248
+# characters (MAX_PATH - 12) and other file operations from 260. The
+# extended-length marker opts absolute paths into the Unicode APIs that accept
+# long paths; stored and logged paths stay plain.
+_WINDOWS_LONG_PATH_THRESHOLD = 248
+
+
+def _os_path(path: str, *, extra_length: int = 0) -> str:
+    """Path to hand to the operating system, extended-length on Windows."""
+    if os.name != "nt" or not os.path.isabs(path) or path.startswith("\\\\?\\"):
+        return path
+    if len(path) + extra_length < _WINDOWS_LONG_PATH_THRESHOLD:
+        return path
+    normalized = os.path.abspath(path)
+    if normalized.startswith("\\\\.\\"):
+        return normalized
+    if normalized.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + normalized[2:]
+    return "\\\\?\\" + normalized
+
+
+def _plain_path(path: str) -> str:
+    """Remove an extended-length prefix applied by `_os_path`."""
+    if path.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + path[8:]
+    if path.startswith("\\\\?\\"):
+        return path[4:]
+    return path
+
+
+def _real_path(path: str) -> str:
+    return _plain_path(os.path.realpath(_os_path(path)))
+
+
 def _is_reparse(info: os.stat_result) -> bool:
     attributes = getattr(info, "st_file_attributes", 0)
     reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
@@ -152,7 +186,7 @@ def _require_absolute_root(root: str) -> str:
 
 def _require_directory(path: str) -> os.stat_result:
     try:
-        info = os.lstat(path)
+        info = os.lstat(_os_path(path))
     except OSError as error:
         raise SnapshotStoreError(f"snapshot directory unavailable: {_safe_str(error)}") from error
     if _is_reparse(info) or not stat.S_ISDIR(info.st_mode):
@@ -174,8 +208,8 @@ def _require_owned_parent(root: str, path: str) -> None:
     parent = os.path.dirname(path)
     _require_directory(root)
     _require_directory(parent)
-    root_real = os.path.realpath(root)
-    parent_real = os.path.realpath(parent)
+    root_real = _real_path(root)
+    parent_real = _real_path(parent)
     try:
         if os.path.commonpath((root_real, parent_real)) != root_real:
             raise SnapshotStoreError("snapshot parent escapes CAS root")
@@ -185,7 +219,7 @@ def _require_owned_parent(root: str, path: str) -> None:
 
 def _read_regular_file(path: str, *, max_bytes: int, expected_size: int | None = None) -> bytes:
     try:
-        before = os.lstat(path)
+        before = os.lstat(_os_path(path))
     except OSError as error:
         raise SnapshotStoreError(f"snapshot file missing: {os.path.basename(path)}") from error
     if _is_reparse(before) or not stat.S_ISREG(before.st_mode):
@@ -197,7 +231,7 @@ def _read_regular_file(path: str, *, max_bytes: int, expected_size: int | None =
 
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(path, flags)
+        fd = os.open(_os_path(path), flags)
     except OSError as error:
         raise SnapshotStoreError(f"snapshot file open failed: {os.path.basename(path)}") from error
     try:
@@ -217,7 +251,7 @@ def _read_regular_file(path: str, *, max_bytes: int, expected_size: int | None =
         os.close(fd)
 
     try:
-        after = os.lstat(path)
+        after = os.lstat(_os_path(path))
     except OSError as error:
         raise SnapshotStoreError(f"snapshot file disappeared: {os.path.basename(path)}") from error
     if _is_reparse(after) or not _same_file(opened, after) or after.st_size != len(data):
@@ -255,7 +289,7 @@ def _directory_fsync_unsupported(error: OSError) -> bool:
 def _fsync_directory(path: str) -> None:
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
     try:
-        fd = os.open(path, flags)
+        fd = os.open(_os_path(path), flags)
     except OSError as error:
         if _directory_fsync_unsupported(error):
             return
@@ -272,7 +306,9 @@ def _fsync_directory(path: str) -> None:
 
 def _atomic_write_bytes(path: str, data: bytes, written: list[int]) -> None:
     parent = os.path.dirname(path)
-    fd, temp_path = tempfile.mkstemp(dir=parent, prefix=os.path.basename(path) + ".", suffix=".tmp")
+    temp_dir = _os_path(parent, extra_length=len(os.path.basename(path)) + 14)
+    fd, temp_path = tempfile.mkstemp(dir=temp_dir, prefix=os.path.basename(path) + ".", suffix=".tmp")
+    temp_path = _plain_path(temp_path)
     try:
         view = memoryview(data)
         while view:
@@ -284,13 +320,13 @@ def _atomic_write_bytes(path: str, data: bytes, written: list[int]) -> None:
         os.fsync(fd)
         os.close(fd)
         fd = -1
-        os.replace(temp_path, path)
+        os.replace(_os_path(temp_path), _os_path(path))
         _fsync_directory(parent)
     finally:
         if fd >= 0:
             os.close(fd)
         try:
-            os.remove(temp_path)
+            os.remove(_os_path(temp_path))
         except OSError:
             pass
 
@@ -307,16 +343,16 @@ def _initialize_for_write(root: str, written: list[int]) -> None:
     root = _require_absolute_root(root)
     parent = os.path.dirname(root)
     _require_directory(parent)
-    if not os.path.lexists(root):
-        os.mkdir(root)
+    if not os.path.lexists(_os_path(root)):
+        os.mkdir(_os_path(root))
         _fsync_directory(parent)
     _require_directory(root)
 
     marker_path = _owned_path(root, FORMAT_FILENAME)
-    if os.path.lexists(marker_path):
+    if os.path.lexists(_os_path(marker_path)):
         _validate_format(root)
     else:
-        with os.scandir(root) as entries:
+        with os.scandir(_os_path(root)) as entries:
             if next(entries, None) is not None:
                 raise SnapshotStoreError("CAS root has state but its FORMAT marker is missing")
         _atomic_write_bytes(marker_path, CAS_FORMAT_MARKER, written)
@@ -324,8 +360,8 @@ def _initialize_for_write(root: str, written: list[int]) -> None:
 
     for dirname in (BLOBS_DIRNAME, GENERATIONS_DIRNAME):
         path = _owned_path(root, dirname)
-        if not os.path.lexists(path):
-            os.mkdir(path)
+        if not os.path.lexists(_os_path(path)):
+            os.mkdir(_os_path(path))
             _fsync_directory(root)
         _require_directory(path)
 
@@ -348,7 +384,7 @@ def _validate_reference(value: Any, field: str) -> dict[str, Any]:
 def _read_pointer(root: str, *, required: bool) -> dict[str, Any] | None:
     current_path = _owned_path(root, CURRENT_FILENAME)
     _require_owned_parent(root, current_path)
-    if not os.path.lexists(current_path):
+    if not os.path.lexists(_os_path(current_path)):
         if required:
             raise SnapshotStoreError("CAS FORMAT exists but CURRENT.json is missing")
         return None
@@ -480,7 +516,7 @@ def _read_generation(
 
 
 def _active_root_key(root: str) -> str:
-    return os.path.normcase(os.path.realpath(root))
+    return os.path.normcase(_real_path(root))
 
 
 def _register_active(root: str, digests: set[str]) -> None:
@@ -804,7 +840,7 @@ def _generation_outcome_digest(generation: dict[str, Any]) -> str:
 def _file_identity(path: str) -> tuple[int, int] | None:
     """Size and mtime of a plain regular file, or None when it is not one."""
     try:
-        info = os.lstat(path)
+        info = os.lstat(_os_path(path))
     except OSError:
         return None
     if _is_reparse(info) or not stat.S_ISREG(info.st_mode):
@@ -879,7 +915,7 @@ def remember_restored_legacy_checkpoint(
     disagrees with the payload, no record is made and the next save writes.
     """
     try:
-        with open(manifest_path, encoding="utf-8") as handle:
+        with open(_os_path(manifest_path), encoding="utf-8") as handle:
             manifest = json.load(handle)
     except (OSError, ValueError):
         return
@@ -1152,7 +1188,7 @@ def _write_blob(
 ) -> None:
     path = _owned_path(root, BLOBS_DIRNAME, f"{digest}.blob")
     _require_owned_parent(root, path)
-    if os.path.lexists(path):
+    if os.path.lexists(_os_path(path)):
         if verified_digests is not None and digest in verified_digests:
             # This process already wrote or hash-verified this exact blob, so
             # re-reading it on every save only re-pays I/O for unchanged data.
@@ -1180,7 +1216,7 @@ def _new_generation_id(root: str) -> str:
     for _ in range(16):
         generation = uuid.uuid4().hex
         path = _owned_path(root, GENERATIONS_DIRNAME, f"{generation}.json")
-        if not os.path.lexists(path):
+        if not os.path.lexists(_os_path(path)):
             return generation
     raise SnapshotStoreError("could not allocate a unique snapshot generation")
 
@@ -1239,7 +1275,7 @@ def _bounded_gc(
             for dirname, pattern, retained in specs:
                 directory = _owned_path(root, dirname)
                 _require_directory(directory)
-                with os.scandir(directory) as iterator:
+                with os.scandir(_os_path(directory)) as iterator:
                     entries = []
                     for index, entry in enumerate(iterator):
                         if index >= MAX_GC_ENTRIES:
@@ -1253,19 +1289,19 @@ def _bounded_gc(
                     if _is_reparse(info) or not stat.S_ISREG(info.st_mode):
                         return
                     if match.group(1) not in retained:
-                        planned.append(entry.path)
+                        planned.append(os.path.join(directory, entry.name))
                         if len(planned) >= MAX_GC_DELETIONS:
                             break
                 if len(planned) >= MAX_GC_DELETIONS:
                     break
 
             for path in planned:
-                info = os.lstat(path)
+                info = os.lstat(_os_path(path))
                 if _is_reparse(info) or not stat.S_ISREG(info.st_mode):
                     return
             changed_directories: set[str] = set()
             for path in planned:
-                os.remove(path)
+                os.remove(_os_path(path))
                 changed_directories.add(os.path.dirname(path))
             for directory in changed_directories:
                 _fsync_directory(directory)
@@ -1326,7 +1362,7 @@ def snapshot_cas_v2(
         root = _require_absolute_root(root)
         # Read the pointer from a read-only view before creating anything: the
         # unchanged-outcome skip below must decide from durable state alone.
-        pointer = _read_pointer(root, required=False) if os.path.isdir(root) else None
+        pointer = _read_pointer(root, required=False) if os.path.isdir(_os_path(root)) else None
         saved = sorted(payload)
         pruned = sorted(name for name in oversized if name in ns) if prune_oversized else []
         repairable_digests: set[str] = set()
@@ -1503,8 +1539,8 @@ def legacy_payload_is_fresher(legacy_path: str, cas_root: str) -> bool:
     Any doubt (missing file, non-regular entry) keeps the default v2 choice.
     """
     try:
-        legacy_info = os.lstat(legacy_path)
-        pointer_info = os.lstat(_owned_path(cas_root, CURRENT_FILENAME))
+        legacy_info = os.lstat(_os_path(legacy_path))
+        pointer_info = os.lstat(_os_path(_owned_path(cas_root, CURRENT_FILENAME)))
     except OSError:
         return False
     if _is_reparse(legacy_info) or not stat.S_ISREG(legacy_info.st_mode):
@@ -1520,7 +1556,7 @@ def _cleanup_stale_migration_roots(cas_root: str) -> None:
     prefix = os.path.basename(cas_root) + _MIGRATION_DIRNAME_MARKER
     now = time.time()
     try:
-        with os.scandir(parent) as iterator:
+        with os.scandir(_os_path(parent)) as iterator:
             entries = [entry for entry in iterator if entry.name.startswith(prefix)]
     except OSError:
         return
@@ -1530,7 +1566,7 @@ def _cleanup_stale_migration_roots(cas_root: str) -> None:
                 continue
             if now - entry.stat(follow_symlinks=False).st_mtime < _MIGRATION_STALE_AFTER_S:
                 continue
-            shutil.rmtree(entry.path, ignore_errors=True)
+            shutil.rmtree(_os_path(os.path.join(parent, entry.name)), ignore_errors=True)
         except OSError:
             continue
 
@@ -1561,9 +1597,12 @@ def migrate_legacy_to_cas(
     root = _require_absolute_root(cas_root)
     parent = os.path.dirname(root) or "."
     _cleanup_stale_migration_roots(root)
+    migration_prefix = os.path.basename(root) + _MIGRATION_DIRNAME_MARKER
     temp_root = tempfile.mkdtemp(
-        prefix=os.path.basename(root) + _MIGRATION_DIRNAME_MARKER, dir=parent
+        prefix=migration_prefix,
+        dir=_os_path(parent, extra_length=len(migration_prefix) + 9),
     )
+    temp_root = _plain_path(temp_root)
     try:
         result = snapshot_cas_v2(
             ns,
@@ -1579,7 +1618,7 @@ def migrate_legacy_to_cas(
         if "error" in result:
             return result
         try:
-            os.rename(temp_root, root)
+            os.rename(_os_path(temp_root), _os_path(root))
         except OSError as error:
             # `snapshot_cas_v2` published its success into `committed` before
             # the flip failed; that entry describes the discarded temp root,
@@ -1596,8 +1635,8 @@ def migrate_legacy_to_cas(
     finally:
         # After a successful rename this is a no-op (the directory moved); on
         # any failure it removes the half-built root so nothing is left behind.
-        if os.path.lexists(temp_root):
-            shutil.rmtree(temp_root, ignore_errors=True)
+        if os.path.lexists(_os_path(temp_root)):
+            shutil.rmtree(_os_path(temp_root), ignore_errors=True)
 
 
 def restore_cas_v2(
