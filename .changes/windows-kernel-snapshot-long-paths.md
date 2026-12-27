@@ -1,0 +1,1 @@
+- Fixed Windows kernel snapshots for child sessions by using extended-length paths for CAS v2 store file and directory operations, so blob paths longer than 260 characters save and restore normally.
