@@ -208,6 +208,7 @@ async fn run_attempt(
         &emit,
         &mut AgentLoopMetricState::default(),
         Some(stream_fn),
+        false, // action_recheck: this test predates the flag
     )
     .await
     .unwrap();
