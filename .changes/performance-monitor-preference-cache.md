@@ -1,0 +1,1 @@
+- Fixed performance monitoring reading `performance-monitor.json` from disk for every recorded metric by caching the parsed preference and re-reading it only when the file modification time or length changes.
