@@ -1,0 +1,1 @@
+- Fixed failed kernel snapshot metrics so each failure records a bounded `error_class` (`path_too_long`, `timeout`, `kernel_not_running`, `serialize_error`, `write_error`, `unsupported_runtime`, or `unknown`) and a short safe `error_message` instead of null.

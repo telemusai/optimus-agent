@@ -3720,6 +3720,7 @@ impl KernelState {
         state: Option<&SnapshotMetricState>,
         outcome: PerformanceMetricOutcome,
         metadata: Option<&SnapshotPerformanceMetadata>,
+        failure_reason: Option<&str>,
     ) {
         let Some(state) = state else {
             return;
@@ -3732,6 +3733,15 @@ impl KernelState {
         let next_cell_start = match (following_cell_queued_at, dequeued_at) {
             (Some(queued), Some(dequeued)) => Some(queued.max(dequeued)),
             _ => None,
+        };
+        // A3: a successful snapshot keeps `error_class` null; a failed or
+        // aborted one records the stable class of its failure and a fixed safe
+        // phrase. The Python error text (which can contain paths) is not kept.
+        let (error_class, error_message) = if outcome == PerformanceMetricOutcome::Success {
+            (None, None)
+        } else {
+            let (class, message) = snapshot_failure_class(failure_reason.unwrap_or(""));
+            (Some(class.to_string()), Some(message.to_string()))
         };
         let event = PerformanceMetricEvent {
             operation: "snapshot".to_string(),
@@ -3879,6 +3889,8 @@ impl KernelState {
                     crate::core::kernel::shared::elapsed_metric_ms(next_cell_start, ended_at),
                 ),
             ],
+            error_class,
+            error_message,
         };
         safe_record_performance_metric(Some(&state.recorder), event);
     }
@@ -3929,6 +3941,10 @@ impl KernelState {
         });
         let mut metric_metadata: Option<SnapshotPerformanceMetadata> = None;
         let mut metric_outcome = PerformanceMetricOutcome::Failure;
+        // A3: why the attempt failed (Python snapshot error text or the kernel
+        // error). Only classified into the bounded metric fields, never stored
+        // raw.
+        let mut metric_failure: Option<String> = None;
         let outcome = async {
             if self.requires_cas_capability(KernelRestoreSource::Auto)
                 && !self
@@ -3939,6 +3955,9 @@ impl KernelState {
                     .any(|format| format == "cas-v2")
             {
                 self.append_kernel_diagnostic("state snapshot requires a CAS v2-capable Python runtime");
+                metric_failure = Some(
+                    "state snapshot requires a CAS v2-capable Python runtime".to_string(),
+                );
                 return None;
             }
             let cas_root = self.cas_root_path();
@@ -3973,7 +3992,9 @@ impl KernelState {
             let r = match r {
                 Ok(r) => r,
                 Err(error) => {
-                    self.append_kernel_diagnostic(&format!("state snapshot error: {}", error_message(&error)));
+                    let detail = error_message(&error);
+                    self.append_kernel_diagnostic(&format!("state snapshot error: {}", detail));
+                    metric_failure = Some(detail);
                     return None;
                 }
             };
@@ -4009,6 +4030,7 @@ impl KernelState {
                 let diagnostic = format!("state snapshot {how}: {detail}");
                 let this = self.clone();
                 this.append_kernel_diagnostic(&diagnostic);
+                metric_failure = Some(diagnostic);
                 return None;
             }
             let fields = r.done_fields.clone().unwrap_or_default();
@@ -4077,6 +4099,7 @@ impl KernelState {
             metric_state.as_ref(),
             metric_outcome,
             metric_metadata.as_ref(),
+            metric_failure.as_deref(),
         );
         outcome
     }
@@ -4751,6 +4774,74 @@ fn snapshot_format_field(format: Option<KernelSnapshotFormat>) -> &'static str {
     }
 }
 
+/// A3: stable class and short safe phrase for a failed kernel snapshot.
+///
+/// The Python runtime's error text can contain file paths and variable names,
+/// so it is only classified here and never copied into the metric record. The
+/// class token belongs to the bounded `error_class` vocabulary; the phrase is
+/// a fixed ASCII string safe for the opt-in `error_message` field.
+fn snapshot_failure_class(reason: &str) -> (&'static str, &'static str) {
+    let lowered = reason.to_lowercase();
+    let has = |pattern: &str| lowered.contains(pattern);
+    if has("file name too long")
+        || has("filename or extension is too long")
+        || has("path too long")
+        || has("name too long")
+        || has("enametoolong")
+        || has("errno 36")
+        || has("winerror 206")
+    {
+        ("path_too_long", "snapshot path too long")
+    } else if has("cas v2-capable python runtime") {
+        ("unsupported_runtime", "snapshot requires a newer Python runtime")
+    } else if has("timed out") || has("timeout") || has("deadline") {
+        ("timeout", "snapshot timed out")
+    } else if has("stdin is not connected")
+        || has("shut down")
+        || has("shutting down")
+        || has("terminally stopped")
+        || has("kernel not running")
+        || has("not running")
+        || has("was disposed")
+        || has("superseded")
+        || has("startup aborted")
+        || has("ready state is missing")
+        || has("kernel exited")
+        || has("become ready")
+        || has("bootstrap failed")
+        || has("kernel venv")
+        || has("python kernel")
+        || has("kernel runtime speaks")
+        || has("kernel protocol error")
+    {
+        ("kernel_not_running", "kernel not running")
+    } else if has("serializ")
+        || has("dill unavailable")
+        || has("snapshot exceeds")
+        || has("pickle")
+        || has("size cap")
+    {
+        ("serialize_error", "snapshot serialization error")
+    } else if has("write failed")
+        || has("manifest write failed")
+        || has("short snapshot write")
+        || has("snapshot file")
+        || has("snapshot directory")
+        || has("no space left")
+        || has("permission denied")
+        || has("access is denied")
+        || has("read-only file system")
+        || has("input/output error")
+        || has("oserror")
+        || has("errno")
+        || has("winerror")
+    {
+        ("write_error", "snapshot write error")
+    } else {
+        ("unknown", "snapshot failed")
+    }
+}
+
 /// A6: adaptive hard timeout for snapshot execution.
 ///
 /// Scales the 60 s baseline with the last successful snapshot (its serialized
@@ -5071,8 +5162,8 @@ for line in sys.stdin:
         }
         input.insert("private_variable_name".into(), json!("synthetic-payload"));
         let metadata = as_snapshot_performance_metadata(Some(&Value::Object(input))).unwrap();
-        manager.state.record_snapshot_metric(Some(&metric), PerformanceMetricOutcome::Success, Some(&metadata));
-        manager.state.record_snapshot_metric(Some(&metric), PerformanceMetricOutcome::Failure, None);
+        manager.state.record_snapshot_metric(Some(&metric), PerformanceMetricOutcome::Success, Some(&metadata), None);
+        manager.state.record_snapshot_metric(Some(&metric), PerformanceMetricOutcome::Failure, None, None);
         let events = recorder.0.lock().unwrap();
         assert_eq!(events.len(), 2);
         for (index, key) in SNAPSHOT_DETAIL_KEYS.iter().enumerate() {
@@ -5085,6 +5176,83 @@ for line in sys.stdin:
             assert!(!event.measurements.iter().any(|(key, _)| *key == "private_variable_name"));
             // A5/A6: serialization_reused_names and dropped_names_count were added.
             assert_eq!(event.measurements.len(), 35);
+        }
+    }
+
+    #[test]
+    fn failed_snapshot_records_error_class_and_success_keeps_it_null() {
+        #[derive(Default)]
+        struct Recorder(Mutex<Vec<PerformanceMetricEvent>>);
+        impl PerformanceMetricRecorder for Recorder {
+            fn session_id(&self) -> &str { "snapshot-failure-class" }
+            fn monotonic_now(&self) -> f64 { 100.0 }
+            fn record(&self, event: PerformanceMetricEvent) { self.0.lock().unwrap().push(event); }
+        }
+        let recorder = Arc::new(Recorder::default());
+        let metric = SnapshotMetricState {
+            recorder: recorder.clone(), started_at: Some(1.0),
+            timing: Arc::new(Mutex::new(SnapshotQueueTiming::default())),
+        };
+        let manager = new_repl_kernel_manager(KernelManagerOptions::default());
+        let reasons = [
+            None,
+            Some("state snapshot failed: CAS v2 snapshot failed: [WinError 206] The filename or extension is too long: 'C:/Users/private/user-data/state.v2'"),
+            Some("state snapshot failed: something unexpected"),
+            Some("state snapshot timed out: "),
+            Some("state snapshot error: Kernel stdin is not connected"),
+            Some("state snapshot failed: CAS v2 snapshot failed: snapshot exceeds aggregate snapshot size cap"),
+            Some("state snapshot failed: write: [Errno 28] No space left on device"),
+        ];
+        for (index, reason) in reasons.iter().enumerate() {
+            manager.state.record_snapshot_metric(
+                Some(&metric),
+                if index == 0 {
+                    PerformanceMetricOutcome::Success
+                } else if index == 3 {
+                    PerformanceMetricOutcome::Cancelled
+                } else {
+                    PerformanceMetricOutcome::Failure
+                },
+                None,
+                *reason,
+            );
+        }
+        let events = recorder.0.lock().unwrap();
+        assert_eq!(events.len(), 7);
+        assert_eq!(events[0].outcome, Some(PerformanceMetricOutcome::Success));
+        assert_eq!(events[0].error_class, None);
+        assert_eq!(events[0].error_message, None);
+        let classes: Vec<Option<&str>> =
+            events[1..].iter().map(|event| event.error_class.as_deref()).collect();
+        assert_eq!(
+            classes,
+            vec![
+                Some("path_too_long"),
+                Some("unknown"),
+                Some("timeout"),
+                Some("kernel_not_running"),
+                Some("serialize_error"),
+                Some("write_error"),
+            ]
+        );
+        let messages: Vec<Option<&str>> =
+            events[1..].iter().map(|event| event.error_message.as_deref()).collect();
+        assert_eq!(
+            messages,
+            vec![
+                Some("snapshot path too long"),
+                Some("snapshot failed"),
+                Some("snapshot timed out"),
+                Some("kernel not running"),
+                Some("snapshot serialization error"),
+                Some("snapshot write error"),
+            ]
+        );
+        // The raw error text (which carries a user path) never enters the event.
+        for event in events.iter() {
+            let wire = serde_json::to_string(&(event.error_class.clone(), event.error_message.clone())).unwrap();
+            assert!(!wire.contains("private"));
+            assert!(!wire.contains("WinError"));
         }
     }
 

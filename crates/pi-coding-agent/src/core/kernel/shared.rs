@@ -1307,6 +1307,11 @@ pub struct PerformanceMetricEvent {
     pub component: Option<String>,
     pub outcome: Option<PerformanceMetricOutcome>,
     pub measurements: Vec<(&'static str, Option<f64>)>,
+    /// A3: bounded failure class token; `None` on success.
+    pub error_class: Option<String>,
+    /// A3: short safe failure text (no paths or user data); the recorder keeps
+    /// it only when its error-text gate is enabled.
+    pub error_message: Option<String>,
 }
 
 pub trait PerformanceMetricRecorder: Send + Sync {
