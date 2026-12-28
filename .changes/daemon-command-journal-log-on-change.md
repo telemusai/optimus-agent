@@ -1,0 +1,1 @@
+- Fixed the daemon command recovery journal log repeating an unchanged backlog listing every 30 minutes. It now reports the first state after start and each real backlog change (record count or digest of record keys and result states).

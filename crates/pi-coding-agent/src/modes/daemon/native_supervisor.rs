@@ -93,10 +93,6 @@ const RESPONSE_BATCH_LIMIT: usize = 8;
 
 /// `ROSTER_WATCHDOG_INTERVAL_MS` / `ROSTER_STALE_AFTER_MS` (daemon-supervisor.ts:194-195).
 const ROSTER_WATCHDOG_INTERVAL_MS: u64 = 15_000;
-/// Maximum rate for the aged repeat of the command-journal pending report
-/// (audit D-07): a backlog that persists unchanged is re-reported at most
-/// this often, so a never-resolved command cannot hide behind "no change".
-const PENDING_COMMAND_JOURNAL_REPORT_INTERVAL_MS: u64 = 30 * 60 * 1000;
 const ROSTER_STALE_AFTER_MS: u64 = 3 * ROSTER_HEARTBEAT_INTERVAL_MS;
 
 /// `SCHEDULED_WAKE_RETRY_MS` / `SCHEDULED_WAKE_MAX_TIMEOUT_MS` / `SCHEDULED_WAKE_CLIENT_ID`
@@ -402,7 +398,8 @@ struct Supervisor {
     /// `this.pendingSessionNames` (daemon-supervisor.ts:4545-4552): reservation keys held while a
     /// create with a name is in flight, so two concurrent creates cannot both pass the check.
     pending_session_names: Mutex<HashSet<String>>,
-    /// Rate-limit state for the bounded command-journal pending report (audit D-07).
+    /// Last reported command-journal pending state for the bounded report (audit D-07):
+    /// record count plus the digest of record keys and result states.
     pending_command_journal_log: Mutex<Option<(usize, u64)>>,
 }
 
@@ -575,6 +572,21 @@ pub(crate) async fn run_daemon_supervisor_mode(socket_path: Option<String>, mut 
     // A15: bounded flush of the lifecycle telemetry before the supervisor exits.
     supervisor.lifecycle.close().await;
     result.and(release)
+}
+
+/// Decides whether the command-journal pending report is written. The first
+/// report after start and every changed backlog state (record count plus the
+/// digest of record keys and result states) are written; an unchanged repeat
+/// is skipped. An empty backlog clears the remembered state.
+fn pending_command_journal_should_report(last: &mut Option<(usize, u64)>, total: usize, digest: u64) -> bool {
+    if total == 0 {
+        *last = None;
+        return false;
+    }
+    let state = (total, digest);
+    if *last == Some(state) { return false; }
+    *last = Some(state);
+    true
 }
 
 impl Supervisor {
@@ -1569,23 +1581,18 @@ impl Supervisor {
 
     /// Bounded command-journal delivery observability (audit D-07): entries that
     /// were received but never resolved are uncertain commands that are never
-    /// replayed; this only makes the backlog observable. It logs at startup, on
-    /// count changes, and at most once per aged interval; it never resends and
-    /// adds no wire shape.
+    /// replayed; this only makes the backlog observable. It logs the first report
+    /// after start and every real change (record count or digest of record keys
+    /// and result states); an unchanged periodic report is not written again. It
+    /// never resends and adds no wire shape.
     fn report_pending_command_journal(&self) {
-        let summary = self.journal.lock().unwrap().pending_summary();
-        if summary.total == 0 {
-            *self.pending_command_journal_log.lock().unwrap() = None;
-            return;
-        }
-        let now = supervisor_now_ms();
-        let mut state = self.pending_command_journal_log.lock().unwrap();
-        let should_log = match *state {
-            None => true,
-            Some((count, at)) => count != summary.total || now.saturating_sub(at) >= PENDING_COMMAND_JOURNAL_REPORT_INTERVAL_MS,
+        let (summary, digest) = {
+            let journal = self.journal.lock().unwrap();
+            (journal.pending_summary(), journal.pending_state_digest())
         };
-        if !should_log { return; }
-        *state = Some((summary.total, now));
+        let mut state = self.pending_command_journal_log.lock().unwrap();
+        if !pending_command_journal_should_report(&mut state, summary.total, digest) { return; }
+        let now = supervisor_now_ms();
         let oldest = summary.oldest_recorded_at.as_deref().unwrap_or("unknown");
         let oldest_type = summary.oldest_command_type.as_deref().unwrap_or("unknown");
         eprintln!(
@@ -5387,5 +5394,35 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+    }
+
+    #[test]
+    fn pending_command_journal_report_writes_first_and_changed_states_only() {
+        let dir = std::env::temp_dir().join(format!("pending-journal-report-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("command-journal.jsonl").to_string_lossy().to_string();
+        let mut journal = CommandRecoveryJournal::new(&path).unwrap();
+        let mut last = None;
+        journal.begin("client", "c-1", "prompt").unwrap();
+        // The first report after start is always written.
+        let summary = journal.pending_summary();
+        assert!(pending_command_journal_should_report(&mut last, summary.total, journal.pending_state_digest()));
+        // Two identical periodic states produce one log entry.
+        let summary = journal.pending_summary();
+        assert!(!pending_command_journal_should_report(&mut last, summary.total, journal.pending_state_digest()));
+        let summary = journal.pending_summary();
+        assert!(!pending_command_journal_should_report(&mut last, summary.total, journal.pending_state_digest()));
+        // A changed count produces another log entry.
+        journal.begin("client", "c-2", "create").unwrap();
+        let summary = journal.pending_summary();
+        assert!(pending_command_journal_should_report(&mut last, summary.total, journal.pending_state_digest()));
+        // A changed result state with the same count is also a real change.
+        journal.record_result("client", "c-1", DaemonResponse::success(Some("c-1"), "prompt", None)).unwrap();
+        let summary = journal.pending_summary();
+        assert!(pending_command_journal_should_report(&mut last, summary.total, journal.pending_state_digest()));
+        // Identical state again: no duplicate log entry.
+        let summary = journal.pending_summary();
+        assert!(!pending_command_journal_should_report(&mut last, summary.total, journal.pending_state_digest()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
