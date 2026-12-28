@@ -170,6 +170,7 @@ mod tests {
 
     #[test]
     fn reserved_keys_win_over_caller_fields() {
+        let _sink_guard = test_sink_guard();
         let captured: std::sync::Arc<Mutex<Vec<Value>>> = std::sync::Arc::new(Mutex::new(Vec::new()));
         let sink_target = captured.clone();
         set_log_sink(Some(Box::new(move |entry| {
