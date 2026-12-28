@@ -1,0 +1,1 @@
+- Fixed `provider stream failure` logs and error causes storing sensitive response header values such as `set-cookie`, `authorization` and token, secret, API key, credential or session headers; those values are now `[REDACTED]`.

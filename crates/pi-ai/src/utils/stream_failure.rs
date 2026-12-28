@@ -459,7 +459,7 @@ pub fn format_stream_failure_message(error: &ThrownStreamError<'_>) -> String {
         return match error {
             ThrownStreamError::Error(err) => err.to_string(),
             ThrownStreamError::Message(message) => (*message).to_string(),
-            ThrownStreamError::Value(value) => value.to_string(),
+            ThrownStreamError::Value(value) => with_redacted_headers(value).to_string(),
             ThrownStreamError::Failure(failure) => failure.message.clone(),
         };
     }
@@ -499,7 +499,10 @@ fn diagnostic_error_from_thrown(error: &ThrownStreamError<'_>) -> DiagnosticErro
                 .filter(|message| !message.is_empty())
                 .or(name);
             match (name, message) {
-                (None, _) | (_, None) => extract_diagnostic_error(&ThrownValue::Json(value)),
+                (None, _) | (_, None) => {
+                    let redacted = with_redacted_headers(value);
+                    extract_diagnostic_error(&ThrownValue::Json(&redacted))
+                }
                 (Some(name), Some(message)) => DiagnosticErrorInfo {
                     name: Some(name.to_string()),
                     message: message.to_string(),
@@ -509,6 +512,46 @@ fn diagnostic_error_from_thrown(error: &ThrownStreamError<'_>) -> DiagnosticErro
             }
         }
     }
+}
+
+/// Replaces every sensitive header VALUE in `headers` with `[REDACTED]`,
+/// keeping the header names and all other headers unchanged. Sensitive names
+/// are the cookie and authorization headers and any name containing a token,
+/// secret, API key, credential or session marker. Plain integer values (counts
+/// and limits such as `"0"` or `"99"`) are kept readable.
+fn redact_sensitive_headers(headers: &mut Map<String, Value>) {
+    for (name, value) in headers.iter_mut() {
+        let lower = name.to_lowercase();
+        let sensitive = matches!(
+            lower.as_str(),
+            "set-cookie" | "cookie" | "authorization" | "proxy-authorization"
+        ) || ["token", "secret", "api-key", "apikey", "credential", "session"]
+            .iter()
+            .any(|marker| lower.contains(*marker));
+        if sensitive && !is_plain_count(value) {
+            *value = Value::String("[REDACTED]".to_string());
+        }
+    }
+}
+
+/// True when `value` is a JSON string whose trimmed text is one or more ASCII
+/// digits only, such as `"0"` or `"99"`. Such plain integer values are counts
+/// and limits, not secrets, so they stay readable in logs.
+fn is_plain_count(value: &Value) -> bool {
+    match value.as_str().map(str::trim) {
+        Some(text) => !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()),
+        None => false,
+    }
+}
+
+/// A copy of a thrown error value with sensitive `headers` values redacted,
+/// for rendering into a log, a metric or a user-facing error message.
+fn with_redacted_headers(value: &Value) -> Value {
+    let mut redacted = value.clone();
+    if let Some(headers) = redacted.get_mut("headers").and_then(Value::as_object_mut) {
+        redact_sensitive_headers(headers);
+    }
+    redacted
 }
 
 /// Record a terminal stream failure on the message (structured diagnostic that
@@ -555,7 +598,7 @@ pub fn record_stream_failure(
         ThrownStreamError::Failure(failure) => failure.message.clone(),
         ThrownStreamError::Error(err) => err.to_string(),
         ThrownStreamError::Message(message) => (*message).to_string(),
-        ThrownStreamError::Value(value) => value.to_string(),
+        ThrownStreamError::Value(value) => with_redacted_headers(value).to_string(),
     };
     let mut fields = Map::new();
     fields.insert(
@@ -812,6 +855,229 @@ mod tests {
                 .get("kind")
                 .and_then(Value::as_str),
             Some("overloaded")
+        );
+    }
+
+    #[test]
+    fn redact_sensitive_headers_replaces_only_sensitive_values() {
+        let mut headers = json!({
+            "set-cookie": "session=secret-cookie; Path=/",
+            "authorization": "Bearer secret-token",
+            "x-request-id": "req_123",
+            "content-type": "application/json",
+        })
+        .as_object()
+        .expect("header map")
+        .clone();
+        redact_sensitive_headers(&mut headers);
+        assert_eq!(
+            headers.get("set-cookie").and_then(Value::as_str),
+            Some("[REDACTED]")
+        );
+        assert_eq!(
+            headers.get("authorization").and_then(Value::as_str),
+            Some("[REDACTED]")
+        );
+        assert_eq!(
+            headers.get("x-request-id").and_then(Value::as_str),
+            Some("req_123")
+        );
+        assert_eq!(
+            headers.get("content-type").and_then(Value::as_str),
+            Some("application/json")
+        );
+    }
+
+    #[test]
+    fn redact_sensitive_headers_matches_every_sensitive_name_marker() {
+        let mut headers = json!({
+            "cookie": "a=1",
+            "proxy-authorization": "Basic abc",
+            "x-auth-token": "t",
+            "client-secret": "s",
+            "x-api-key": "k1",
+            "apiKey": "k2",
+            "x-credential-id": "c",
+            "copilot-edits-session": "sess",
+            "x-tokens-remaining": "99",
+            "x-token-limit": "0",
+            "x-request-id": "req_123",
+        })
+        .as_object()
+        .expect("header map")
+        .clone();
+        redact_sensitive_headers(&mut headers);
+        for name in [
+            "cookie",
+            "proxy-authorization",
+            "x-auth-token",
+            "client-secret",
+            "x-api-key",
+            "apiKey",
+            "x-credential-id",
+            "copilot-edits-session",
+        ] {
+            assert_eq!(
+                headers.get(name).and_then(Value::as_str),
+                Some("[REDACTED]"),
+                "header {name}"
+            );
+        }
+        assert_eq!(
+            headers.get("x-tokens-remaining").and_then(Value::as_str),
+            Some("99")
+        );
+        assert_eq!(
+            headers.get("x-token-limit").and_then(Value::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            headers.get("x-request-id").and_then(Value::as_str),
+            Some("req_123")
+        );
+    }
+
+    #[test]
+    fn unknown_error_value_text_redacts_sensitive_headers() {
+        // A value with its own `name` (and no `message`) reports that name as the
+        // diagnostic message, so the headers are only exercised by the formatted
+        // fallback text.
+        let named = json!({
+            "name": "Odd",
+            "headers": {
+                "set-cookie": "session=secret-cookie",
+                "x-request-id": "req_123",
+            },
+        });
+        let thrown = ThrownStreamError::Value(&named);
+        let formatted = format_stream_failure_message(&thrown);
+        assert!(!formatted.contains("session=secret-cookie"), "{formatted}");
+        assert!(
+            formatted.contains("\"set-cookie\":\"[REDACTED]\""),
+            "{formatted}"
+        );
+        assert!(
+            formatted.contains("\"x-request-id\":\"req_123\""),
+            "{formatted}"
+        );
+        let diagnostic = diagnostic_error_from_thrown(&thrown);
+        assert_eq!(diagnostic.name.as_deref(), Some("Odd"));
+        assert_eq!(diagnostic.message, "Odd");
+        assert!(!diagnostic.message.contains("session=secret-cookie"));
+
+        // A value with neither `name` nor `message` falls back to the redacted
+        // JSON rendering for the diagnostic message.
+        let unnamed = json!({
+            "headers": {
+                "set-cookie": "session=secret-cookie",
+                "x-request-id": "req_123",
+            },
+        });
+        let thrown = ThrownStreamError::Value(&unnamed);
+        let formatted = format_stream_failure_message(&thrown);
+        assert!(!formatted.contains("session=secret-cookie"), "{formatted}");
+        assert!(
+            formatted.contains("\"set-cookie\":\"[REDACTED]\""),
+            "{formatted}"
+        );
+        assert!(
+            formatted.contains("\"x-request-id\":\"req_123\""),
+            "{formatted}"
+        );
+        let diagnostic = diagnostic_error_from_thrown(&thrown);
+        assert_eq!(diagnostic.name.as_deref(), Some("ThrownValue"));
+        assert!(
+            diagnostic.message.contains("[REDACTED]"),
+            "{}",
+            diagnostic.message
+        );
+        assert!(
+            !diagnostic.message.contains("session=secret-cookie"),
+            "{}",
+            diagnostic.message
+        );
+    }
+
+    #[test]
+    fn provider_stream_failure_log_cause_redacts_sensitive_headers() {
+        struct ResetSink;
+        impl Drop for ResetSink {
+            fn drop(&mut self) {
+                crate::log::set_log_sink(None);
+            }
+        }
+        let _sink_guard = crate::log::test_sink_guard();
+        let _reset = ResetSink;
+        let captured: std::sync::Arc<std::sync::Mutex<Vec<Value>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink_target = captured.clone();
+        let me = std::thread::current().id();
+        crate::log::set_log_sink(Some(Box::new(move |entry| {
+            if std::thread::current().id() == me
+                && entry.get("msg").and_then(Value::as_str) == Some("provider stream failure")
+            {
+                sink_target.lock().unwrap().push(entry.clone());
+            }
+        })));
+
+        let model = crate::types::Model::new(
+            "m",
+            "M",
+            "openai-responses",
+            "openai",
+            "https://example.test",
+        );
+        let mut message = AssistantMessage::default();
+        message.stop_reason = "error".to_string();
+        message.error_message = Some("Provider rate limit exceeded".to_string());
+        let error = json!({
+            "name": "Error",
+            "message": "429 rate limited",
+            "status": 429,
+            "headers": {
+                "set-cookie": "session=top-secret-cookie; Path=/",
+                "authorization": "Bearer top-secret-token",
+                "x-request-id": "req_123",
+                "content-type": "application/json",
+            },
+            "error": {"type": "rate_limit_error", "message": "rate limited"},
+        });
+        record_stream_failure(&model, &mut message, &ThrownStreamError::Value(&error));
+
+        let entries = captured.lock().unwrap();
+        let entry = entries.last().expect("provider stream failure log entry");
+        let cause = entry
+            .get("cause")
+            .and_then(Value::as_str)
+            .expect("cause text");
+        assert!(
+            !cause.contains("top-secret-cookie"),
+            "cookie value leaked: {cause}"
+        );
+        assert!(
+            !cause.contains("top-secret-token"),
+            "token value leaked: {cause}"
+        );
+        let cause_value: Value = serde_json::from_str(cause).expect("cause is JSON");
+        let headers = cause_value
+            .get("headers")
+            .and_then(Value::as_object)
+            .expect("headers map kept");
+        assert_eq!(
+            headers["set-cookie"],
+            Value::String("[REDACTED]".to_string())
+        );
+        assert_eq!(
+            headers["authorization"],
+            Value::String("[REDACTED]".to_string())
+        );
+        assert_eq!(
+            headers["x-request-id"],
+            Value::String("req_123".to_string())
+        );
+        assert_eq!(
+            headers["content-type"],
+            Value::String("application/json".to_string())
         );
     }
 }
