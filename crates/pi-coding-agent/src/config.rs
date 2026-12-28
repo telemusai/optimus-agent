@@ -1145,10 +1145,8 @@ pub fn append_rotating_log(log_path: &str, message: &str, max_bytes: u64) {
                 // Drop any prior .old first: renameSync fails on Windows if it exists.
                 let old = format!("{log_path}.old");
                 let _ = std::fs::remove_file(&old);
-                if std::fs::rename(path, &old).is_err() {
-                    // Keep appending rather than dropping the log on a rotation failure.
-                    return Ok(());
-                }
+                // Keep appending to the current file if rotation fails, never drop the line.
+                let _ = std::fs::rename(path, &old);
             }
         }
         use std::io::Write;
@@ -1438,6 +1436,21 @@ mod tests {
         assert!(Path::new(&format!("{path}.old")).exists());
         let current = std::fs::read_to_string(&path).unwrap();
         assert_eq!(current, "second\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotating_log_keeps_the_line_when_rotation_fails() {
+        let dir = std::env::temp_dir().join(format!("pi-config-log-rotate-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("test.log");
+        let path = path.to_string_lossy().to_string();
+        append_rotating_log(&path, "first", 4);
+        // A directory at .old makes both remove_file and rename fail.
+        std::fs::create_dir_all(format!("{path}.old")).unwrap();
+        append_rotating_log(&path, "second", 4);
+        let current = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(current, "first\nsecond\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -36,6 +36,13 @@ impl RefinementCurrentness {
     }
 }
 
+fn format_progress_line(active: bool, reason: &'static str, elapsed_ms: u128, stage_ms: u128) -> String {
+    let timestamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    format!(
+        "{timestamp} refinement_progress active={active} stage={reason:?} elapsed_ms={elapsed_ms} previous_stage_ms={stage_ms}"
+    )
+}
+
 pub(super) struct RefinementProgress {
     session: Arc<AgentSession>,
     generation: u64,
@@ -75,7 +82,7 @@ impl RefinementProgress {
             elapsed
         };
         // Fixed stage labels and monotonic durations only. Never log planner input/output or auth.
-        eprintln!("refinement_progress active={active} stage={reason:?} elapsed_ms={elapsed_ms} previous_stage_ms={stage_ms}");
+        eprintln!("{}", format_progress_line(active, reason, elapsed_ms, stage_ms));
         if self
             .session
             .refinement_progress_generation
@@ -140,5 +147,23 @@ pub(super) struct RefinementCommitFence(pub(super) CommitFence);
 impl Drop for RefinementCommitFence {
     fn drop(&mut self) {
         self.0.release();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progress_line_starts_with_utc_rfc3339_timestamp_and_keeps_fields() {
+        let line = format_progress_line(true, "Refinement queued", 12, 34);
+        let (timestamp, fields) = line.split_once(' ').expect("timestamp and fields");
+        assert!(timestamp.ends_with('Z'), "timestamp is not UTC: {timestamp}");
+        let parsed = chrono::DateTime::parse_from_rfc3339(timestamp).expect("parseable RFC 3339 timestamp");
+        assert_eq!(parsed.offset().local_minus_utc(), 0);
+        assert_eq!(
+            fields,
+            "refinement_progress active=true stage=\"Refinement queued\" elapsed_ms=12 previous_stage_ms=34"
+        );
     }
 }
