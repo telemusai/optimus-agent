@@ -246,6 +246,23 @@ impl CommandRecoveryJournal {
         summary
     }
 
+    /// Deterministic digest of unresolved entry keys and result states. A changed
+    /// digest marks a real backlog change even when the record count is unchanged.
+    pub fn pending_state_digest(&self) -> u64 {
+        let mut keys: Vec<&String> = self.entries.keys().collect();
+        keys.sort();
+        let mut digest: u64 = 0xcbf2_9ce4_8422_2325;
+        for key in keys {
+            for byte in key.as_bytes() {
+                digest ^= u64::from(*byte);
+                digest = digest.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            digest ^= u64::from(self.entries[key].response.is_some());
+            digest = digest.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        digest
+    }
+
     pub fn acknowledge(&mut self, client_id: &str, command_id: &str) -> Result<(), String> {
         let key = create_command_idempotency_key(client_id, command_id);
         if !self.entries.contains_key(&key) {
@@ -501,6 +518,28 @@ mod tests {
         assert_eq!(summary.oldest_command_type.as_deref(), Some("create"));
         journal.acknowledge("client", "c-2").unwrap();
         assert_eq!(journal.pending_summary().total, 0);
+    }
+
+    #[test]
+    fn pending_state_digest_tracks_entry_keys_and_result_states() {
+        let path = temp_path("journal.jsonl");
+        let mut journal = CommandRecoveryJournal::new(&path).unwrap();
+        let empty = journal.pending_state_digest();
+        assert_eq!(empty, journal.pending_state_digest());
+        journal.begin("client", "c-1", "prompt").unwrap();
+        let one_pending = journal.pending_state_digest();
+        assert_ne!(empty, one_pending);
+        journal.begin("client", "c-2", "create").unwrap();
+        let two_pending = journal.pending_state_digest();
+        assert_ne!(one_pending, two_pending);
+        // A result changes the digest without changing the record count.
+        journal.record_result("client", "c-1", response("c-1")).unwrap();
+        let two_with_result = journal.pending_state_digest();
+        assert_eq!(journal.pending_summary().total, 2);
+        assert_ne!(two_pending, two_with_result);
+        assert_eq!(two_with_result, journal.pending_state_digest());
+        journal.acknowledge("client", "c-1").unwrap();
+        assert_ne!(two_with_result, journal.pending_state_digest());
     }
 
     #[test]
