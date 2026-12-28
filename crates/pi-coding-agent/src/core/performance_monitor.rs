@@ -5,7 +5,7 @@ pub mod throughput;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use pi_agent_core::performance_metrics::{
     PerformanceMetricEvent, PerformanceMetricIdScope, PerformanceMetricRecorder,
@@ -21,6 +21,27 @@ use super::performance_metrics::{
 pub struct PerformanceMonitor {
     agent_dir: PathBuf,
     environment_enabled: bool,
+    preference: Arc<Mutex<Option<CachedPreference>>>,
+    #[cfg(test)]
+    preference_reads: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[derive(Clone, Copy)]
+struct PreferenceStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+impl PreferenceStamp {
+    fn matches(&self, other: &Self) -> bool {
+        self.len == other.len && self.modified.is_some() && self.modified == other.modified
+    }
+}
+
+struct CachedPreference {
+    /// `None` when the preference file was missing.
+    stamp: Option<PreferenceStamp>,
+    result: Result<bool, String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -57,7 +78,13 @@ impl PerformanceMonitor {
     }
 
     pub fn new(agent_dir: impl Into<PathBuf>, environment_enabled: bool) -> Self {
-        Self { agent_dir: agent_dir.into(), environment_enabled }
+        Self {
+            agent_dir: agent_dir.into(),
+            environment_enabled,
+            preference: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            preference_reads: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
     }
 
     pub fn preference_path(&self) -> PathBuf {
@@ -69,13 +96,38 @@ impl PerformanceMonitor {
     }
 
     pub fn enabled(&self) -> Result<bool, String> {
-        let file = match std::fs::File::open(self.preference_path()) {
+        let path = self.preference_path();
+        let mut cache = self.preference.lock().unwrap_or_else(|e| e.into_inner());
+        let current = match std::fs::metadata(&path) {
+            Ok(metadata) => Some(PreferenceStamp { len: metadata.len(), modified: metadata.modified().ok() }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(format!("Cannot read monitoring preference: {error}")),
+        };
+        if let Some(cached) = cache.as_ref() {
+            let unchanged = match (&cached.stamp, &current) {
+                (None, None) => true,
+                (Some(previous), Some(current)) => previous.matches(current),
+                _ => false,
+            };
+            if unchanged {
+                return cached.result.clone();
+            }
+        }
+        let result = self.read_enabled(&path);
+        *cache = Some(CachedPreference { stamp: current, result: result.clone() });
+        result
+    }
+
+    fn read_enabled(&self, path: &Path) -> Result<bool, String> {
+        let file = match std::fs::File::open(path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(self.environment_enabled);
             }
             Err(error) => return Err(format!("Cannot read monitoring preference: {error}")),
         };
+        #[cfg(test)]
+        self.preference_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let mut contents = Vec::new();
         file.take(1025).read_to_end(&mut contents)
             .map_err(|error| format!("Cannot read monitoring preference: {error}"))?;
@@ -85,6 +137,11 @@ impl PerformanceMonitor {
         serde_json::from_slice::<Preference>(&contents)
             .map(|preference| preference.enabled)
             .map_err(|_| "Invalid monitoring preference; monitoring is OFF.".into())
+    }
+
+    #[cfg(test)]
+    fn preference_reads(&self) -> usize {
+        self.preference_reads.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub fn set_enabled(&self, enabled: bool) -> Result<(), String> {
@@ -98,6 +155,7 @@ impl PerformanceMonitor {
             .map_err(|error| format!("Cannot save monitoring preference: {error}"))?;
         temporary.persist(self.preference_path())
             .map_err(|error| format!("Cannot save monitoring preference: {error}"))?;
+        *self.preference.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if self.enabled()? != enabled {
             return Err("Monitoring preference changed concurrently; run /monitor status.".into());
         }
@@ -361,5 +419,80 @@ mod tests {
             .map(|data| data.lines().count())
             .sum();
         assert_eq!(line_count, 1, "retry does not duplicate records or drop reports");
+    }
+
+    #[test]
+    fn preference_change_is_seen_by_the_next_call() {
+        let temp = tempfile::tempdir().unwrap();
+        let monitor = PerformanceMonitor::new(temp.path(), false);
+        assert_eq!(monitor.enabled(), Ok(false));
+        std::fs::write(monitor.preference_path(), r#"{"enabled":true}"#).unwrap();
+        assert_eq!(monitor.enabled(), Ok(true));
+        std::fs::write(monitor.preference_path(), r#"{"enabled":false}"#).unwrap();
+        assert_eq!(monitor.enabled(), Ok(false));
+        // A change that keeps the same length is detected through the modification time.
+        let same_length_on = r#"{"enabled":true }"#;
+        let same_length_off = r#"{"enabled":false}"#;
+        assert_eq!(same_length_on.len(), same_length_off.len());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::fs::write(monitor.preference_path(), same_length_on).unwrap();
+        assert_eq!(monitor.enabled(), Ok(true));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::fs::write(monitor.preference_path(), same_length_off).unwrap();
+        assert_eq!(monitor.enabled(), Ok(false));
+        // Removing the file falls back to the environment flag.
+        std::fs::remove_file(monitor.preference_path()).unwrap();
+        assert_eq!(monitor.enabled(), Ok(false));
+    }
+
+    #[test]
+    fn missing_preference_uses_the_environment_flag() {
+        let temp = tempfile::tempdir().unwrap();
+        let monitor = PerformanceMonitor::new(temp.path(), true);
+        assert_eq!(monitor.enabled(), Ok(true));
+        assert_eq!(monitor.enabled(), Ok(true));
+        assert_eq!(monitor.preference_reads(), 0);
+        assert_eq!(PerformanceMonitor::new(temp.path(), false).enabled(), Ok(false));
+    }
+
+    #[test]
+    fn invalid_preference_is_off_with_the_existing_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let monitor = PerformanceMonitor::new(temp.path(), true);
+        std::fs::write(monitor.preference_path(), "broken").unwrap();
+        assert_eq!(
+            monitor.enabled(),
+            Err("Invalid monitoring preference; monitoring is OFF.".into())
+        );
+        assert_eq!(
+            monitor.enabled(),
+            Err("Invalid monitoring preference; monitoring is OFF.".into())
+        );
+        std::fs::write(monitor.preference_path(), r#"{"enabled":true}"#).unwrap();
+        assert_eq!(monitor.enabled(), Ok(true));
+        std::fs::write(monitor.preference_path(), "x".repeat(1025)).unwrap();
+        assert_eq!(
+            monitor.enabled(),
+            Err("Monitoring preference is too large; monitoring is OFF.".into())
+        );
+    }
+
+    #[test]
+    fn unchanged_preference_is_not_read_again() {
+        let temp = tempfile::tempdir().unwrap();
+        let monitor = PerformanceMonitor::new(temp.path(), true);
+        std::fs::write(monitor.preference_path(), r#"{"enabled":false}"#).unwrap();
+        assert_eq!(monitor.enabled(), Ok(false));
+        assert_eq!(monitor.preference_reads(), 1);
+        for _ in 0..5 {
+            assert_eq!(monitor.enabled(), Ok(false));
+        }
+        assert_eq!(monitor.preference_reads(), 1);
+        let clone = monitor.clone();
+        assert_eq!(clone.enabled(), Ok(false));
+        assert_eq!(monitor.preference_reads(), 1);
+        std::fs::write(monitor.preference_path(), r#"{"enabled":true}"#).unwrap();
+        assert_eq!(clone.enabled(), Ok(true));
+        assert_eq!(monitor.preference_reads(), 2);
     }
 }
