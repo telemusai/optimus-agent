@@ -41,6 +41,15 @@ impl PerformanceMetricRecorder for KernelPerformanceMetricAdapter {
             let measurement = serde_json::from_value(Value::String(name.to_owned())).ok()?;
             Some((measurement, value.filter(|value| value.is_finite() && *value >= 0.0)))
         }).collect();
+        // A3: only a known bounded failure class token survives; the emitter
+        // already reduced snapshot failure text to a fixed safe phrase.
+        let error_class = event
+            .error_class
+            .as_deref()
+            .and_then(session_metrics::PerformanceMetricErrorClass::from_token);
+        let error_message = session_metrics::sanitize_performance_metric_error_message(
+            event.error_message.as_deref(),
+        );
         session_metrics::safe_record_performance_metric(Some(&self.recorder), session_metrics::PerformanceMetricEvent {
             operation,
             identity: Some(session_metrics::PerformanceMetricIdentity { component, ..Default::default() }),
@@ -48,13 +57,12 @@ impl PerformanceMetricRecorder for KernelPerformanceMetricAdapter {
             measurements: Some(measurements),
             correlation: None,
             usage: None,
-            // The kernel event carries no failure detail or stage today; the
-            // fields stay explicit so a future emitter cannot inherit stale
-            // struct defaults by accident.
+            // The kernel event carries no stage; the fields stay explicit so a
+            // future emitter cannot inherit stale struct defaults by accident.
             stage: None,
-            error_class: None,
+            error_class,
             http_status: None,
-            error_message: None,
+            error_message,
         });
     }
 }
@@ -89,6 +97,7 @@ mod tests {
                 ("write_ms", Some(10.0)), ("serialized_bytes", Some(1024.0)),
                 ("written_bytes", Some(512.0)), ("next_cell_delay_ms", None),
             ],
+            ..Default::default()
         }
     }
 
@@ -109,6 +118,46 @@ mod tests {
         assert!(wire["measurements"]["next_cell_delay_ms"].is_null());
         assert!(wire.get("usage").is_none());
         assert!(wire.get("correlation").is_none());
+        // A successful snapshot carries no failure class or message.
+        assert_eq!(events[0].error_class, None);
+        assert_eq!(events[0].error_message, None);
+        assert!(wire.get("error_class").is_none());
+        assert!(wire.get("error_message").is_none());
+    }
+
+    #[test]
+    fn kernel_metrics_map_snapshot_failure_class_and_safe_message() {
+        for (token, expected) in [
+            ("path_too_long", session_metrics::PerformanceMetricErrorClass::PathTooLong),
+            ("kernel_not_running", session_metrics::PerformanceMetricErrorClass::KernelNotRunning),
+            ("serialize_error", session_metrics::PerformanceMetricErrorClass::SerializeError),
+            ("write_error", session_metrics::PerformanceMetricErrorClass::WriteError),
+            ("unsupported_runtime", session_metrics::PerformanceMetricErrorClass::UnsupportedRuntime),
+            ("timeout", session_metrics::PerformanceMetricErrorClass::Timeout),
+            ("unknown", session_metrics::PerformanceMetricErrorClass::Unknown),
+        ] {
+            let capture = Arc::new(Capture::default());
+            let adapter = KernelPerformanceMetricAdapter::new(capture.clone());
+            let mut event = snapshot();
+            event.outcome = Some(PerformanceMetricOutcome::Failure);
+            event.error_class = Some(token.into());
+            event.error_message = Some("snapshot failed".into());
+            adapter.record(event);
+            let events = capture.0.lock().unwrap();
+            assert_eq!(events[0].error_class, Some(expected), "{token}");
+            assert_eq!(events[0].error_message.as_deref(), Some("snapshot failed"));
+            let wire = serde_json::to_value(&events[0]).unwrap();
+            assert_eq!(wire["error_class"], token);
+            assert_eq!(wire["error_message"], "snapshot failed");
+        }
+        // Unknown tokens are dropped rather than persisted as free-form text.
+        let capture = Arc::new(Capture::default());
+        let adapter = KernelPerformanceMetricAdapter::new(capture.clone());
+        let mut event = snapshot();
+        event.outcome = Some(PerformanceMetricOutcome::Failure);
+        event.error_class = Some("made up class".into());
+        adapter.record(event);
+        assert_eq!(capture.0.lock().unwrap()[0].error_class, None);
     }
 
     #[test]

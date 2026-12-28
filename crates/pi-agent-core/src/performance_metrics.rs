@@ -122,6 +122,16 @@ pub enum PerformanceMetricErrorClass {
     Timeout,
     Cancelled,
     Unknown,
+    /// A kernel snapshot path exceeded the filesystem's name limit.
+    PathTooLong,
+    /// The kernel runtime was not running when a snapshot was attempted.
+    KernelNotRunning,
+    /// A kernel snapshot failed while serializing the namespace.
+    SerializeError,
+    /// A kernel snapshot failed while writing snapshot files.
+    WriteError,
+    /// The kernel runtime lacks a capability the snapshot requires.
+    UnsupportedRuntime,
 }
 
 impl PerformanceMetricErrorClass {
@@ -135,6 +145,11 @@ impl PerformanceMetricErrorClass {
             PerformanceMetricErrorClass::Timeout => "timeout",
             PerformanceMetricErrorClass::Cancelled => "cancelled",
             PerformanceMetricErrorClass::Unknown => "unknown",
+            PerformanceMetricErrorClass::PathTooLong => "path_too_long",
+            PerformanceMetricErrorClass::KernelNotRunning => "kernel_not_running",
+            PerformanceMetricErrorClass::SerializeError => "serialize_error",
+            PerformanceMetricErrorClass::WriteError => "write_error",
+            PerformanceMetricErrorClass::UnsupportedRuntime => "unsupported_runtime",
         }
     }
 
@@ -149,6 +164,11 @@ impl PerformanceMetricErrorClass {
             "timeout" => PerformanceMetricErrorClass::Timeout,
             "cancelled" => PerformanceMetricErrorClass::Cancelled,
             "unknown" => PerformanceMetricErrorClass::Unknown,
+            "path_too_long" => PerformanceMetricErrorClass::PathTooLong,
+            "kernel_not_running" => PerformanceMetricErrorClass::KernelNotRunning,
+            "serialize_error" => PerformanceMetricErrorClass::SerializeError,
+            "write_error" => PerformanceMetricErrorClass::WriteError,
+            "unsupported_runtime" => PerformanceMetricErrorClass::UnsupportedRuntime,
             _ => return None,
         })
     }
@@ -1043,6 +1063,21 @@ mod tests {
         assert_eq!(sanitize_performance_metric_stage(Some(&"x".repeat(33))), None);
         assert_eq!(sanitize_performance_metric_stage(Some("")), None);
         assert_eq!(sanitize_performance_metric_stage(None), None);
+    }
+
+    #[test]
+    fn snapshot_failure_error_classes_round_trip_as_bounded_tokens() {
+        for (class, token) in [
+            (PerformanceMetricErrorClass::PathTooLong, "path_too_long"),
+            (PerformanceMetricErrorClass::KernelNotRunning, "kernel_not_running"),
+            (PerformanceMetricErrorClass::SerializeError, "serialize_error"),
+            (PerformanceMetricErrorClass::WriteError, "write_error"),
+            (PerformanceMetricErrorClass::UnsupportedRuntime, "unsupported_runtime"),
+        ] {
+            assert_eq!(class.as_str(), token);
+            assert_eq!(PerformanceMetricErrorClass::from_token(token), Some(class));
+            assert_eq!(serde_json::to_string(&class).unwrap(), format!("\"{token}\""));
+        }
     }
 
     #[test]
