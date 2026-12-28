@@ -1,0 +1,1 @@
+- Fixed rotating log lines being dropped when log rotation fails, and prefixed refinement progress log lines with UTC RFC 3339 timestamps with milliseconds.
